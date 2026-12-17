@@ -193,7 +193,6 @@ if barstate.islast
             p.ln.set_color(c)
             p.ln.set_width(isStrong ? 3 : isWeak ? 1 : 2)
             p.ln.set_style(isWeak ? line.style_dashed : line.style_solid)
-            p.ln.set_x1(math.max(p.born, bar_index - 4500))
             p.lb.set_xy(bar_index + lblOffset, p.price)
             p.lb.set_text(txt)
             p.lb.set_color(c)

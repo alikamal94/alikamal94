@@ -186,7 +186,6 @@ f_render(array<Pool> pools, bool isHigh, int sIdx, int wIdx, int nextIdx, int ma
                 txt += " ◄ NEXT TARGET"
             p.ln.set_color(c)
             p.ln.set_width(isStrong ? 3 : isWeak ? 1 : 2)
-            p.ln.set_x1(math.max(p.born, bar_index - 4500))
             p.lb.set_xy(bar_index + lblOffset, p.price)
             p.lb.set_text(txt)
             p.lb.set_color(c)
