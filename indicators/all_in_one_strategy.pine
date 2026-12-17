@@ -1,0 +1,222 @@
+//@version=6
+// All-in-One STRATEGY: Supply & Demand + RSI signals and MACD EMA Scalper signals
+// ---------------------------------------------------------------------------
+// Backtest version of the two signal modules of the All-in-One indicator.
+// Add it to a chart and open the "Strategy Tester" tab to see the results.
+//
+// * Choose which signals trade in the "What to trade" section.
+// * Entry at the close of the signal bar. One trade at a time: new signals
+//   are ignored while a trade is open.
+// * Exit at a stop (x ATR) or a target (reward : risk), fixed at entry.
+// * Set your broker's costs in Settings > Properties (Commission, Slippage).
+//   On 1M charts costs decide the result, so do not leave them at zero.
+// * The scalper expects a chart below its higher timeframe (1M with 5M).
+strategy("All-in-One Strategy: S&D RSI + MACD EMA Scalper", shorttitle = "All-in-One Strategy", overlay = true, initial_capital = 10000, default_qty_type = strategy.percent_of_equity, default_qty_value = 10, commission_type = strategy.commission.percent, commission_value = 0.0, slippage = 0, process_orders_on_close = true, pyramiding = 0, max_boxes_count = 200)
+
+// ========================================================= WHAT TO TRADE ===
+grpOn = "What to trade"
+sdOn       = input.bool(true, "Trade Supply & Demand + RSI signals", group = grpOn)
+scOn       = input.bool(true, "Trade MACD EMA scalper signals", group = grpOn)
+allowLong  = input.bool(true, "Take buys", group = grpOn)
+allowShort = input.bool(true, "Take sells", group = grpOn)
+
+grpX = "Exits"
+slAtr = input.float(1.5, "Stop distance (x ATR)", minval = 0.1, step = 0.1, group = grpX)
+rr    = input.float(1.5, "Reward : risk", minval = 0.1, step = 0.1, group = grpX)
+
+// ================================================================ INPUTS ===
+grpSD = "Supply & Demand + RSI"
+sdSwingLen     = input.int(10, "Swing length", minval = 2, group = grpSD)
+sdDepartAtr    = input.float(1.5, "Min move away from zone (x ATR)", minval = 0.0, step = 0.1, group = grpSD)
+sdMinHeightAtr = input.float(0.25, "Min zone height (x ATR)", minval = 0.05, step = 0.05, group = grpSD)
+sdMaxHeightAtr = input.float(1.5, "Max zone height (x ATR)", minval = 0.1, step = 0.1, group = grpSD)
+sdMaxZones     = input.int(4, "Max active zones per side", minval = 1, maxval = 20, group = grpSD)
+sdMaxTests     = input.int(3, "Retire zone after this many tests", minval = 1, group = grpSD)
+sdRsiLen       = input.int(14, "RSI length", minval = 2, group = grpSD)
+sdRsiOS        = input.float(35, "RSI oversold level (buys)", minval = 1, maxval = 50, group = grpSD)
+sdRsiOB        = input.float(65, "RSI overbought level (sells)", minval = 50, maxval = 99, group = grpSD)
+sdRsiLook      = input.int(5, "RSI lookback (bars)", minval = 1, group = grpSD)
+sdRequireTurn  = input.bool(true, "RSI must be turning in signal direction", group = grpSD)
+sdNeedCandle   = input.bool(true, "Require rejection candle", group = grpSD)
+sdCooldown     = input.int(5, "Min bars between same-side signals", minval = 0, group = grpSD)
+sdDemandCol    = input.color(color.new(color.teal, 80), "Demand zone", group = grpSD)
+sdSupplyCol    = input.color(color.new(color.red, 80), "Supply zone", group = grpSD)
+
+grpSC = "MACD EMA scalper"
+scHtf         = input.timeframe("5", "Higher timeframe (trend filter)", group = grpSC)
+scEmaFastLen  = input.int(9, "Fast EMA (chart timeframe)", minval = 1, group = grpSC)
+scEmaSlowLen  = input.int(21, "Slow EMA (chart timeframe)", minval = 2, group = grpSC)
+scHtfEmaLen   = input.int(50, "Trend EMA (higher timeframe)", minval = 2, group = grpSC)
+scMacdFast    = input.int(12, "MACD fast length", minval = 1, group = grpSC)
+scMacdSlow    = input.int(26, "MACD slow length", minval = 2, group = grpSC)
+scMacdSig     = input.int(9, "MACD signal length", minval = 1, group = grpSC)
+scNeedHtfMacd = input.bool(true, "Higher-timeframe MACD must agree", group = grpSC)
+scWindow      = input.int(3, "Entry window after MACD cross (bars)", minval = 0, group = grpSC)
+scNeedStack   = input.bool(true, "Fast EMA must be on the right side of slow EMA", group = grpSC)
+scShowEmas    = input.bool(true, "Show EMAs", group = grpSC)
+
+// ================================================================= TYPES ===
+type Zone
+    box   bx
+    float top
+    float bottom
+    int   born
+    int   tests
+    bool  inside
+
+var array<Zone> sdDemand = array.new<Zone>()
+var array<Zone> sdSupply = array.new<Zone>()
+
+atr = ta.atr(14)
+
+// ================================================ SUPPLY & DEMAND + RSI ===
+sdRsi = ta.rsi(close, sdRsiLen)
+sdPh  = ta.pivothigh(high, sdSwingLen, sdSwingLen)
+sdPl  = ta.pivotlow(low, sdSwingLen, sdSwingLen)
+sdLowestAfter  = ta.lowest(low, sdSwingLen)
+sdHighestAfter = ta.highest(high, sdSwingLen)
+sdPivOpen      = open[sdSwingLen]
+sdPivClose     = close[sdSwingLen]
+sdRsiWasLow    = ta.lowest(sdRsi, sdRsiLook) <= sdRsiOS
+sdRsiWasHigh   = ta.highest(sdRsi, sdRsiLook) >= sdRsiOB
+sdRsiUp        = sdRsi > sdRsi[1]
+sdRsiDown      = sdRsi < sdRsi[1]
+
+sd_overlaps(array<Zone> zones, float top, float bottom) =>
+    bool hit = false
+    if zones.size() > 0
+        for i = 0 to zones.size() - 1
+            Zone z = zones.get(i)
+            if top >= z.bottom and bottom <= z.top
+                hit := true
+    hit
+
+sd_trim(array<Zone> zones) =>
+    int removed = 0
+    while zones.size() > sdMaxZones
+        Zone old = zones.shift()
+        old.bx.delete()
+        removed += 1
+    removed
+
+bool sdBuy  = false
+bool sdSell = false
+var int sdLastBuyBar  = na
+var int sdLastSellBar = na
+
+if sdOn and sdDemand.size() > 0
+    for i = sdDemand.size() - 1 to 0
+        Zone z = sdDemand.get(i)
+        if close < z.bottom or z.tests > sdMaxTests
+            z.bx.delete()
+            sdDemand.remove(i)
+        else if bar_index > z.born
+            bool touching = low <= z.top
+            if touching and not z.inside
+                z.tests := z.tests + 1
+                z.bx.set_text("Demand · test " + str.tostring(z.tests))
+            z.inside := touching
+            bool candleOk = not sdNeedCandle or close > open
+            bool rsiOk    = sdRsiWasLow and (not sdRequireTurn or sdRsiUp)
+            bool coolOk   = na(sdLastBuyBar) or bar_index - sdLastBuyBar >= sdCooldown
+            if touching and candleOk and rsiOk and coolOk and barstate.isconfirmed
+                sdBuy := true
+
+if sdOn and sdSupply.size() > 0
+    for i = sdSupply.size() - 1 to 0
+        Zone z = sdSupply.get(i)
+        if close > z.top or z.tests > sdMaxTests
+            z.bx.delete()
+            sdSupply.remove(i)
+        else if bar_index > z.born
+            bool touching = high >= z.bottom
+            if touching and not z.inside
+                z.tests := z.tests + 1
+                z.bx.set_text("Supply · test " + str.tostring(z.tests))
+            z.inside := touching
+            bool candleOk = not sdNeedCandle or close < open
+            bool rsiOk    = sdRsiWasHigh and (not sdRequireTurn or sdRsiDown)
+            bool coolOk   = na(sdLastSellBar) or bar_index - sdLastSellBar >= sdCooldown
+            if touching and candleOk and rsiOk and coolOk and barstate.isconfirmed
+                sdSell := true
+
+if sdBuy
+    sdLastBuyBar := bar_index
+if sdSell
+    sdLastSellBar := bar_index
+
+if sdOn and not na(sdPh) and not na(atr)
+    float zTop = sdPh
+    float h    = math.min(math.max(zTop - math.max(sdPivOpen, sdPivClose), sdMinHeightAtr * atr), sdMaxHeightAtr * atr)
+    float zBot = zTop - h
+    if zTop - sdLowestAfter >= sdDepartAtr * atr and close < zBot and not sd_overlaps(sdSupply, zTop, zBot)
+        box b = box.new(bar_index - sdSwingLen, zTop, bar_index, zBot, border_color = color.new(sdSupplyCol, 30), bgcolor = sdSupplyCol, extend = extend.right, text = "Supply · fresh", text_color = color.new(color.white, 20), text_size = size.small, text_halign = text.align_right)
+        sdSupply.push(Zone.new(b, zTop, zBot, bar_index, 0, false))
+        sd_trim(sdSupply)
+
+if sdOn and not na(sdPl) and not na(atr)
+    float zBot = sdPl
+    float h    = math.min(math.max(math.min(sdPivOpen, sdPivClose) - zBot, sdMinHeightAtr * atr), sdMaxHeightAtr * atr)
+    float zTop = zBot + h
+    if sdHighestAfter - zBot >= sdDepartAtr * atr and close > zTop and not sd_overlaps(sdDemand, zTop, zBot)
+        box b = box.new(bar_index - sdSwingLen, zTop, bar_index, zBot, border_color = color.new(sdDemandCol, 30), bgcolor = sdDemandCol, extend = extend.right, text = "Demand · fresh", text_color = color.new(color.white, 20), text_size = size.small, text_halign = text.align_right)
+        sdDemand.push(Zone.new(b, zTop, zBot, bar_index, 0, false))
+        sd_trim(sdDemand)
+
+// ===================================================== MACD EMA SCALPER ===
+scEmaFast = ta.ema(close, scEmaFastLen)
+scEmaSlow = ta.ema(close, scEmaSlowLen)
+[scMacd, scSig, _] = ta.macd(close, scMacdFast, scMacdSlow, scMacdSig)
+
+sc_htf() =>
+    [m, s, _] = ta.macd(close, scMacdFast, scMacdSlow, scMacdSig)
+    float e = ta.ema(close, scHtfEmaLen)
+    [close[1], e[1], m[1], s[1]]
+
+[scHtfClose, scHtfEma, scHtfMacd, scHtfSig] = request.security(syminfo.tickerid, scHtf, sc_htf(), lookahead = barmerge.lookahead_on)
+
+bool scHtfBull = scHtfClose > scHtfEma and (not scNeedHtfMacd or scHtfMacd > scHtfSig)
+bool scHtfBear = scHtfClose < scHtfEma and (not scNeedHtfMacd or scHtfMacd < scHtfSig)
+
+bool scCrossUp = ta.crossover(scMacd, scSig)
+bool scCrossDn = ta.crossunder(scMacd, scSig)
+int scBarsUp   = ta.barssince(scCrossUp)
+int scBarsDn   = ta.barssince(scCrossDn)
+
+bool scLongSetup  = scHtfBull and scBarsUp <= scWindow and scMacd > scSig and close > scEmaFast and (not scNeedStack or scEmaFast > scEmaSlow)
+bool scShortSetup = scHtfBear and scBarsDn <= scWindow and scMacd < scSig and close < scEmaFast and (not scNeedStack or scEmaFast < scEmaSlow)
+
+var int scUsedLong  = na
+var int scUsedShort = na
+int scLongCrossBar  = bar_index - scBarsUp
+int scShortCrossBar = bar_index - scBarsDn
+
+bool scBuy  = scOn and barstate.isconfirmed and scLongSetup and (na(scUsedLong) or scLongCrossBar != scUsedLong)
+bool scSell = scOn and barstate.isconfirmed and scShortSetup and (na(scUsedShort) or scShortCrossBar != scUsedShort)
+
+if scBuy
+    scUsedLong := scLongCrossBar
+if scSell
+    scUsedShort := scShortCrossBar
+
+// ================================================================ ORDERS ===
+bool goLong  = allowLong and (sdBuy or scBuy)
+bool goShort = allowShort and (sdSell or scSell)
+bool flat    = strategy.position_size == 0
+
+if flat and goLong and not goShort and not na(atr)
+    float risk = slAtr * atr
+    string tag = sdBuy ? "S&D BUY" : "SCALP BUY"
+    strategy.entry("Long", strategy.long, comment = tag)
+    strategy.exit("Long exit", from_entry = "Long", stop = close - risk, limit = close + risk * rr, comment_loss = "stop", comment_profit = "target")
+
+if flat and goShort and not goLong and not na(atr)
+    float risk = slAtr * atr
+    string tag = sdSell ? "S&D SELL" : "SCALP SELL"
+    strategy.entry("Short", strategy.short, comment = tag)
+    strategy.exit("Short exit", from_entry = "Short", stop = close + risk, limit = close - risk * rr, comment_loss = "stop", comment_profit = "target")
+
+// ================================================================ OUTPUT ===
+plot(scOn and scShowEmas ? scEmaFast : na, title = "Scalper fast EMA", color = color.orange, linewidth = 1)
+plot(scOn and scShowEmas ? scEmaSlow : na, title = "Scalper slow EMA", color = color.blue, linewidth = 1)
+plot(scOn and scShowEmas ? scHtfEma : na, title = "Scalper HTF trend EMA", color = color.new(color.gray, 20), linewidth = 2, style = plot.style_stepline)
