@@ -1,0 +1,116 @@
+//@version=6
+// MACD + EMA Scalper (5M trend / 1M entries)
+// ---------------------------------------------------------------------------
+// Put this on the 1-minute chart. The 5-minute chart is read in the background.
+//
+// BUY  : 5M trend is up   (5M close above 5M EMA, 5M MACD above its signal)
+//        + 1M MACD crosses above its signal
+//        + within a few bars price closes above the fast EMA, fast EMA above slow EMA
+// SELL : the mirror image.
+//
+// One signal per MACD cross. Signals print on bar close and the 5M values use
+// the last *closed* 5M bar, so nothing repaints.
+indicator("MACD + EMA Scalper (5M trend / 1M entries)", shorttitle = "MACD EMA Scalp", overlay = true, max_labels_count = 500, max_lines_count = 500)
+
+// ---------------------------------------------------------------- Inputs ---
+grpT = "Timeframes"
+htf = input.timeframe("5", "Higher timeframe (trend filter)", group = grpT, tooltip = "Run the indicator on a chart below this timeframe, e.g. 1M chart with 5M here.")
+
+grpE = "EMAs"
+emaFastLen = input.int(9, "Fast EMA (chart timeframe)", minval = 1, group = grpE)
+emaSlowLen = input.int(21, "Slow EMA (chart timeframe)", minval = 2, group = grpE)
+htfEmaLen  = input.int(50, "Trend EMA (higher timeframe)", minval = 2, group = grpE)
+
+grpM = "MACD"
+macdFast    = input.int(12, "Fast length", minval = 1, group = grpM)
+macdSlow    = input.int(26, "Slow length", minval = 2, group = grpM)
+macdSig     = input.int(9, "Signal length", minval = 1, group = grpM)
+needHtfMacd = input.bool(true, "Higher-timeframe MACD must agree", group = grpM)
+
+grpS = "Entry"
+window    = input.int(3, "Entry window after MACD cross (bars)", minval = 0, group = grpS, tooltip = "How many bars after the MACD cross the EMA conditions are allowed to line up.")
+needStack = input.bool(true, "Fast EMA must be on the right side of slow EMA", group = grpS)
+
+grpR = "Stop / target guide"
+showLevels = input.bool(true, "Draw stop and target for each signal", group = grpR)
+atrLen     = input.int(14, "ATR length", minval = 1, group = grpR)
+slAtr      = input.float(1.5, "Stop distance (x ATR)", minval = 0.1, step = 0.1, group = grpR)
+rr         = input.float(1.5, "Reward : risk", minval = 0.1, step = 0.1, group = grpR)
+lvlBars    = input.int(15, "Level length (bars)", minval = 1, maxval = 200, group = grpR)
+
+grpV = "Display"
+showBg    = input.bool(true, "Shade background by higher-timeframe trend", group = grpV)
+showTable = input.bool(true, "Show status table", group = grpV)
+
+// ------------------------------------------------------------ Calculations -
+emaFast = ta.ema(close, emaFastLen)
+emaSlow = ta.ema(close, emaSlowLen)
+atr     = ta.atr(atrLen)
+[macdLine, sigLine, _] = ta.macd(close, macdFast, macdSlow, macdSig)
+
+// Higher timeframe: values of the last closed HTF bar (no repaint).
+f_htf() =>
+    [m, s, _] = ta.macd(close, macdFast, macdSlow, macdSig)
+    float e = ta.ema(close, htfEmaLen)
+    [close[1], e[1], m[1], s[1]]
+
+[htfClose, htfEma, htfMacd, htfSig] = request.security(syminfo.tickerid, htf, f_htf(), lookahead = barmerge.lookahead_on)
+
+bool htfBull = htfClose > htfEma and (not needHtfMacd or htfMacd > htfSig)
+bool htfBear = htfClose < htfEma and (not needHtfMacd or htfMacd < htfSig)
+
+bool crossUp = ta.crossover(macdLine, sigLine)
+bool crossDn = ta.crossunder(macdLine, sigLine)
+int barsUp   = ta.barssince(crossUp)
+int barsDn   = ta.barssince(crossDn)
+
+bool longSetup  = htfBull and barsUp <= window and macdLine > sigLine and close > emaFast and (not needStack or emaFast > emaSlow)
+bool shortSetup = htfBear and barsDn <= window and macdLine < sigLine and close < emaFast and (not needStack or emaFast < emaSlow)
+
+// One signal per MACD cross.
+var int usedLongCross  = na
+var int usedShortCross = na
+int longCrossBar  = bar_index - barsUp
+int shortCrossBar = bar_index - barsDn
+
+bool buy  = barstate.isconfirmed and longSetup and (na(usedLongCross) or longCrossBar != usedLongCross)
+bool sell = barstate.isconfirmed and shortSetup and (na(usedShortCross) or shortCrossBar != usedShortCross)
+
+if buy
+    usedLongCross := longCrossBar
+    if showLevels
+        float sl = close - slAtr * atr
+        float tp = close + (close - sl) * rr
+        line.new(bar_index, sl, bar_index + lvlBars, sl, color = color.red, style = line.style_dashed)
+        line.new(bar_index, tp, bar_index + lvlBars, tp, color = color.teal, style = line.style_dashed)
+
+if sell
+    usedShortCross := shortCrossBar
+    if showLevels
+        float sl = close + slAtr * atr
+        float tp = close - (sl - close) * rr
+        line.new(bar_index, sl, bar_index + lvlBars, sl, color = color.red, style = line.style_dashed)
+        line.new(bar_index, tp, bar_index + lvlBars, tp, color = color.teal, style = line.style_dashed)
+
+// ----------------------------------------------------------------- Output --
+plot(emaFast, title = "Fast EMA", color = color.orange, linewidth = 1)
+plot(emaSlow, title = "Slow EMA", color = color.blue, linewidth = 1)
+plot(htfEma, title = "HTF trend EMA", color = color.new(color.gray, 20), linewidth = 2, style = plot.style_stepline)
+
+bgcolor(showBg ? (htfBull ? color.new(color.teal, 92) : htfBear ? color.new(color.red, 92) : na) : na, title = "HTF trend")
+
+plotshape(buy, title = "Buy", style = shape.labelup, location = location.belowbar, color = color.teal, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(sell, title = "Sell", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SELL", textcolor = color.white, size = size.small)
+
+var table t = table.new(position.top_right, 2, 3, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+if barstate.islast and showTable
+    bool tfOk = timeframe.in_seconds() < timeframe.in_seconds(htf)
+    table.cell(t, 0, 0, "HTF (" + htf + ") trend", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, 0, htfBull ? "UP - buys only" : htfBear ? "DOWN - sells only" : "MIXED - stand aside", text_color = htfBull ? color.teal : htfBear ? color.red : color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 0, 1, "Chart MACD", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, 1, macdLine > sigLine ? "Above signal" : "Below signal", text_color = macdLine > sigLine ? color.teal : color.red, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 0, 2, "Chart timeframe", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, 2, tfOk ? "OK" : "Switch to a chart below " + htf, text_color = tfOk ? color.teal : color.orange, text_size = size.small, text_halign = text.align_left)
+
+alertcondition(buy, title = "Scalp BUY", message = "MACD EMA Scalper: BUY (HTF trend up, MACD cross up)")
+alertcondition(sell, title = "Scalp SELL", message = "MACD EMA Scalper: SELL (HTF trend down, MACD cross down)")

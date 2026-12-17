@@ -1,0 +1,219 @@
+//@version=6
+// Support & Resistance - Strength Ranked
+// ---------------------------------------------------------------------------
+// Levels come from swing highs and lows. Swings at nearly the same price are
+// merged into one level and counted as extra touches. A level below price is
+// support, a level above price is resistance (broken levels flip role).
+//
+// Strength score (0-100):
+//   * Touches  : more reactions at the level = stronger         (max 50)
+//   * Recency  : touched recently = still relevant              (max 30)
+//   * Volume   : relative volume on the swings at the level     (max 20)
+//   * Breaks   : each time price closes through it, minus 10    (max -30)
+//
+// The chart marks the strongest and weakest support and resistance, and the
+// table lists them with the nearest level on each side.
+indicator("Support & Resistance - Strength Ranked", shorttitle = "S/R Strength", overlay = true, max_lines_count = 500, max_labels_count = 500)
+
+// ---------------------------------------------------------------- Inputs ---
+grpL = "Levels"
+pivLen    = input.int(10, "Swing length", minval = 2, group = grpL)
+tolAtr    = input.float(0.3, "Merge tolerance (x ATR)", minval = 0.0, step = 0.05, group = grpL, tooltip = "Swings within this distance of a level count as another touch of it.")
+maxLevels = input.int(12, "Max levels", minval = 2, maxval = 40, group = grpL)
+maxAge    = input.int(1500, "Drop levels untouched for (bars)", minval = 50, group = grpL)
+
+grpS = "Strength"
+recencyBars = input.int(300, "Bars until recency score fades to zero", minval = 10, group = grpS)
+strongTh    = input.float(60, "Strong at or above", minval = 1, maxval = 100, group = grpS)
+weakTh      = input.float(35, "Weak below", minval = 0, maxval = 99, group = grpS)
+
+grpV = "Display"
+supCol    = input.color(color.teal, "Support", group = grpV)
+resCol    = input.color(color.red, "Resistance", group = grpV)
+lblOffset = input.int(12, "Label offset (bars)", minval = 1, maxval = 200, group = grpV)
+showTable = input.bool(true, "Show summary table", group = grpV)
+
+// ----------------------------------------------------------------- Types ---
+type Level
+    float price
+    int   born
+    int   lastTouch
+    int   touches
+    int   breaks
+    float volRatio
+    line  ln
+    label lb
+
+var array<Level> levels = array.new<Level>()
+
+// ------------------------------------------------------------ Calculations -
+atr       = ta.atr(14)
+volMa     = ta.sma(volume, 50)
+prevClose = close[1]
+ph        = ta.pivothigh(high, pivLen, pivLen)
+pl        = ta.pivotlow(low, pivLen, pivLen)
+pivVol    = nz(volume[pivLen] / volMa[pivLen], 1.0)
+
+f_score(Level p) =>
+    float tPts = math.min(p.touches, 5) * 10.0
+    float rPts = (1.0 - math.min((bar_index - p.lastTouch) * 1.0 / recencyBars, 1.0)) * 30.0
+    float vPts = math.min(p.volRatio, 3.0) / 3.0 * 20.0
+    float pen  = math.min(p.breaks, 3) * 10.0
+    math.max(tPts + rPts + vPts - pen, 0.0)
+
+f_desc(int idx) =>
+    string s = "—"
+    if not na(idx)
+        Level p = levels.get(idx)
+        s := str.tostring(p.price, format.mintick) + "  (" + str.tostring(f_score(p), "#") + ", " + str.tostring(p.touches) + "x)"
+    s
+
+f_add(float price, float vr) =>
+    bool merged = false
+    float tol = tolAtr * atr
+    if levels.size() > 0
+        for i = 0 to levels.size() - 1
+            Level p = levels.get(i)
+            if not merged and math.abs(p.price - price) <= tol
+                p.price     := (p.price * p.touches + price) / (p.touches + 1)
+                p.touches   := p.touches + 1
+                p.lastTouch := bar_index
+                p.volRatio  := math.max(p.volRatio, vr)
+                p.ln.set_y1(p.price)
+                p.ln.set_y2(p.price)
+                merged := true
+    if not merged
+        line l = line.new(bar_index - pivLen, price, bar_index, price, extend = extend.right, color = color.gray, width = 1)
+        label b = label.new(bar_index, price, "", style = label.style_label_left, color = color.gray, textcolor = color.white, size = size.small)
+        levels.push(Level.new(price, bar_index - pivLen, bar_index, 1, 0, vr, l, b))
+        if levels.size() > maxLevels
+            // Drop the weakest existing level (never the one just added).
+            int worst = 0
+            float worstSc = f_score(levels.get(0))
+            for i = 0 to levels.size() - 2
+                float sc = f_score(levels.get(i))
+                if sc < worstSc
+                    worstSc := sc
+                    worst := i
+            Level dead = levels.remove(worst)
+            dead.ln.delete()
+            dead.lb.delete()
+    merged
+
+// ------------------------------------------------- Maintain existing levels -
+bool brokeStrongUp = false
+bool brokeStrongDn = false
+
+if levels.size() > 0
+    for i = levels.size() - 1 to 0
+        Level p = levels.get(i)
+        if bar_index - p.lastTouch > maxAge
+            p.ln.delete()
+            p.lb.delete()
+            levels.remove(i)
+        else if (prevClose - p.price) * (close - p.price) < 0
+            if f_score(p) >= strongTh and barstate.isconfirmed
+                if close > p.price
+                    brokeStrongUp := true
+                else
+                    brokeStrongDn := true
+            if barstate.isconfirmed
+                p.breaks := p.breaks + 1
+
+// ------------------------------------------------------------ New swings ---
+if not na(ph) and not na(atr)
+    f_add(ph, pivVol)
+if not na(pl) and not na(atr)
+    f_add(pl, pivVol)
+
+// ----------------------------------------------------------------- Render --
+var table t = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+
+if barstate.islast
+    int sStrong = na
+    int sWeak   = na
+    int sNear   = na
+    int rStrong = na
+    int rWeak   = na
+    int rNear   = na
+    float sStrongV = na
+    float sWeakV   = na
+    float rStrongV = na
+    float rWeakV   = na
+    float sNearD   = na
+    float rNearD   = na
+    int sCount = 0
+    int rCount = 0
+
+    if levels.size() > 0
+        for i = 0 to levels.size() - 1
+            Level p = levels.get(i)
+            float sc = f_score(p)
+            float d  = math.abs(p.price - close)
+            if p.price < close
+                sCount += 1
+                if na(sStrongV) or sc > sStrongV
+                    sStrongV := sc
+                    sStrong  := i
+                if na(sWeakV) or sc < sWeakV
+                    sWeakV := sc
+                    sWeak  := i
+                if na(sNearD) or d < sNearD
+                    sNearD := d
+                    sNear  := i
+            else
+                rCount += 1
+                if na(rStrongV) or sc > rStrongV
+                    rStrongV := sc
+                    rStrong  := i
+                if na(rWeakV) or sc < rWeakV
+                    rWeakV := sc
+                    rWeak  := i
+                if na(rNearD) or d < rNearD
+                    rNearD := d
+                    rNear  := i
+
+        for i = 0 to levels.size() - 1
+            Level p = levels.get(i)
+            float sc = f_score(p)
+            bool isSup    = p.price < close
+            bool isStrong = sc >= strongTh
+            bool isWeak   = sc < weakTh
+            string grade  = isStrong ? "STRONG" : isWeak ? "WEAK" : "MEDIUM"
+            color c = color.new(isSup ? supCol : resCol, isStrong ? 0 : isWeak ? 60 : 30)
+            string txt = (isSup ? "S " : "R ") + grade + " " + str.tostring(sc, "#") + " · " + str.tostring(p.touches) + "x"
+            if p.breaks > 0
+                txt += " · broken " + str.tostring(p.breaks) + "x"
+            bool isTop = isSup ? (not na(sStrong) and i == sStrong) : (not na(rStrong) and i == rStrong)
+            bool isBot = isSup ? (sCount > 1 and i == sWeak) : (rCount > 1 and i == rWeak)
+            if isTop
+                txt += isSup ? " ★ strongest support" : " ★ strongest resistance"
+            else if isBot
+                txt += isSup ? " · weakest support" : " · weakest resistance"
+            p.ln.set_color(c)
+            p.ln.set_width(isStrong ? 3 : isWeak ? 1 : 2)
+            p.ln.set_style(isWeak ? line.style_dashed : line.style_solid)
+            p.ln.set_x1(math.max(p.born, bar_index - 4500))
+            p.lb.set_xy(bar_index + lblOffset, p.price)
+            p.lb.set_text(txt)
+            p.lb.set_color(c)
+
+    if showTable
+        table.cell(t, 0, 0, "SUPPORT / RESISTANCE", text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 0, "price  (strength, touches)", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 0, 1, "Strongest resistance", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 1, f_desc(rStrong), text_color = resCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 0, 2, "Weakest resistance", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 2, f_desc(rWeak), text_color = resCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 0, 3, "Nearest resistance", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 3, f_desc(rNear), text_color = resCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 0, 4, "Nearest support", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 4, f_desc(sNear), text_color = supCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 0, 5, "Strongest support", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 5, f_desc(sStrong), text_color = supCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 0, 6, "Weakest support", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(t, 1, 6, f_desc(sWeak), text_color = supCol, text_size = size.small, text_halign = text.align_left)
+
+// ----------------------------------------------------------------- Alerts --
+alertcondition(brokeStrongUp, title = "Strong resistance broken", message = "Price closed above a STRONG resistance level")
+alertcondition(brokeStrongDn, title = "Strong support broken", message = "Price closed below a STRONG support level")

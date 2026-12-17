@@ -1,0 +1,155 @@
+//@version=6
+// Supply & Demand Zones + RSI Confirmation
+// ---------------------------------------------------------------------------
+// Zones   : built from swing highs/lows that price left with a strong move.
+//           Supply = swing high down to the candle body. Demand = swing low up
+//           to the candle body. A zone is removed when price closes through it
+//           or after it has been tested too many times (fresh zones are best).
+// BUY     : price taps a demand zone, closes bullish, and RSI was recently
+//           oversold and is turning up.
+// SELL    : price taps a supply zone, closes bearish, and RSI was recently
+//           overbought and is turning down.
+// Signals are only printed on bar close, so they do not repaint.
+indicator("Supply & Demand Zones + RSI Confirmation", shorttitle = "S&D + RSI", overlay = true, max_boxes_count = 200, max_labels_count = 500)
+
+// ---------------------------------------------------------------- Inputs ---
+grpZ = "Zones"
+swingLen     = input.int(10, "Swing length", minval = 2, group = grpZ, tooltip = "Bars on each side needed to confirm a swing high/low. Higher = fewer, bigger zones.")
+departAtr    = input.float(1.5, "Min move away from zone (x ATR)", minval = 0.0, step = 0.1, group = grpZ, tooltip = "Price must leave the swing by at least this much for the zone to count. Higher = only zones with a strong departure.")
+minHeightAtr = input.float(0.25, "Min zone height (x ATR)", minval = 0.05, step = 0.05, group = grpZ)
+maxHeightAtr = input.float(1.5, "Max zone height (x ATR)", minval = 0.1, step = 0.1, group = grpZ)
+maxZones     = input.int(4, "Max active zones per side", minval = 1, maxval = 20, group = grpZ)
+maxTests     = input.int(3, "Retire zone after this many tests", minval = 1, group = grpZ, tooltip = "Each retest uses up orders in the zone. After this many separate visits the zone is removed.")
+
+grpR = "RSI confirmation"
+rsiLen      = input.int(14, "RSI length", minval = 2, group = grpR)
+rsiOS       = input.float(35, "Oversold level (buys)", minval = 1, maxval = 50, group = grpR)
+rsiOB       = input.float(65, "Overbought level (sells)", minval = 50, maxval = 99, group = grpR)
+rsiLook     = input.int(5, "RSI lookback (bars)", minval = 1, group = grpR, tooltip = "RSI must have reached the oversold/overbought level within this many bars.")
+requireTurn = input.bool(true, "RSI must be turning in signal direction", group = grpR)
+
+grpS = "Signals"
+needCandle = input.bool(true, "Require rejection candle (bullish for buy, bearish for sell)", group = grpS)
+cooldown   = input.int(5, "Min bars between same-side signals", minval = 0, group = grpS)
+
+grpC = "Colours"
+demandCol = input.color(color.new(color.teal, 80), "Demand zone", group = grpC)
+supplyCol = input.color(color.new(color.red, 80), "Supply zone", group = grpC)
+
+// ----------------------------------------------------------------- Types ---
+type Zone
+    box   bx
+    float top
+    float bottom
+    int   born
+    int   tests
+    bool  inside
+
+var array<Zone> demand = array.new<Zone>()
+var array<Zone> supply = array.new<Zone>()
+
+// ------------------------------------------------------------ Calculations -
+atr = ta.atr(14)
+rsi = ta.rsi(close, rsiLen)
+ph  = ta.pivothigh(high, swingLen, swingLen)
+pl  = ta.pivotlow(low, swingLen, swingLen)
+
+lowestAfter  = ta.lowest(low, swingLen)
+highestAfter = ta.highest(high, swingLen)
+pivOpen      = open[swingLen]
+pivClose     = close[swingLen]
+
+rsiWasLow  = ta.lowest(rsi, rsiLook) <= rsiOS
+rsiWasHigh = ta.highest(rsi, rsiLook) >= rsiOB
+rsiUp      = rsi > rsi[1]
+rsiDown    = rsi < rsi[1]
+
+f_overlaps(array<Zone> zones, float top, float bottom) =>
+    bool hit = false
+    if zones.size() > 0
+        for i = 0 to zones.size() - 1
+            Zone z = zones.get(i)
+            if top >= z.bottom and bottom <= z.top
+                hit := true
+    hit
+
+f_trim(array<Zone> zones) =>
+    int removed = 0
+    while zones.size() > maxZones
+        Zone old = zones.shift()
+        old.bx.delete()
+        removed += 1
+    removed
+
+// ------------------------------------------------- Manage existing zones ---
+bool buySignal  = false
+bool sellSignal = false
+var int lastBuyBar  = na
+var int lastSellBar = na
+
+if demand.size() > 0
+    for i = demand.size() - 1 to 0
+        Zone z = demand.get(i)
+        if close < z.bottom or z.tests > maxTests
+            z.bx.delete()
+            demand.remove(i)
+        else if bar_index > z.born
+            bool touching = low <= z.top
+            if touching and not z.inside
+                z.tests := z.tests + 1
+                z.bx.set_text("Demand · test " + str.tostring(z.tests))
+            z.inside := touching
+            bool candleOk = not needCandle or close > open
+            bool rsiOk    = rsiWasLow and (not requireTurn or rsiUp)
+            bool coolOk   = na(lastBuyBar) or bar_index - lastBuyBar >= cooldown
+            if touching and candleOk and rsiOk and coolOk and barstate.isconfirmed
+                buySignal := true
+
+if supply.size() > 0
+    for i = supply.size() - 1 to 0
+        Zone z = supply.get(i)
+        if close > z.top or z.tests > maxTests
+            z.bx.delete()
+            supply.remove(i)
+        else if bar_index > z.born
+            bool touching = high >= z.bottom
+            if touching and not z.inside
+                z.tests := z.tests + 1
+                z.bx.set_text("Supply · test " + str.tostring(z.tests))
+            z.inside := touching
+            bool candleOk = not needCandle or close < open
+            bool rsiOk    = rsiWasHigh and (not requireTurn or rsiDown)
+            bool coolOk   = na(lastSellBar) or bar_index - lastSellBar >= cooldown
+            if touching and candleOk and rsiOk and coolOk and barstate.isconfirmed
+                sellSignal := true
+
+if buySignal
+    lastBuyBar := bar_index
+if sellSignal
+    lastSellBar := bar_index
+
+// ------------------------------------------------------- Create new zones --
+if not na(ph) and not na(atr)
+    float zTop = ph
+    float h    = math.min(math.max(zTop - math.max(pivOpen, pivClose), minHeightAtr * atr), maxHeightAtr * atr)
+    float zBot = zTop - h
+    if zTop - lowestAfter >= departAtr * atr and close < zBot and not f_overlaps(supply, zTop, zBot)
+        box b = box.new(bar_index - swingLen, zTop, bar_index, zBot, border_color = color.new(supplyCol, 30), bgcolor = supplyCol, extend = extend.right, text = "Supply · fresh", text_color = color.new(color.white, 20), text_size = size.small, text_halign = text.align_right)
+        supply.push(Zone.new(b, zTop, zBot, bar_index, 0, false))
+        f_trim(supply)
+
+if not na(pl) and not na(atr)
+    float zBot = pl
+    float h    = math.min(math.max(math.min(pivOpen, pivClose) - zBot, minHeightAtr * atr), maxHeightAtr * atr)
+    float zTop = zBot + h
+    if highestAfter - zBot >= departAtr * atr and close > zTop and not f_overlaps(demand, zTop, zBot)
+        box b = box.new(bar_index - swingLen, zTop, bar_index, zBot, border_color = color.new(demandCol, 30), bgcolor = demandCol, extend = extend.right, text = "Demand · fresh", text_color = color.new(color.white, 20), text_size = size.small, text_halign = text.align_right)
+        demand.push(Zone.new(b, zTop, zBot, bar_index, 0, false))
+        f_trim(demand)
+
+// ----------------------------------------------------------------- Output --
+plotshape(buySignal, title = "Buy", style = shape.labelup, location = location.belowbar, color = color.teal, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(sellSignal, title = "Sell", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SELL", textcolor = color.white, size = size.small)
+
+alertcondition(buySignal, title = "S&D Buy", message = "Demand zone tap with RSI confirmation - BUY")
+alertcondition(sellSignal, title = "S&D Sell", message = "Supply zone tap with RSI confirmation - SELL")
