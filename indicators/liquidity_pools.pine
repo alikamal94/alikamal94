@@ -21,7 +21,7 @@ grpP = "Pools"
 pivLen    = input.int(10, "Swing length", minval = 2, group = grpP)
 eqTolAtr  = input.float(0.15, "Equal highs/lows tolerance (x ATR)", minval = 0.0, step = 0.05, group = grpP, tooltip = "Swings within this distance are merged into one pool and counted as equal highs/lows.")
 maxPools  = input.int(8, "Max pools per side", minval = 2, maxval = 30, group = grpP)
-showSwept = input.bool(true, "Keep swept pools as grey dotted lines", group = grpP)
+maxSwept  = input.int(20, "Swept pools kept on chart (0 = none)", minval = 0, maxval = 100, group = grpP)
 showMarks = input.bool(true, "Mark sweeps on chart", group = grpP)
 
 grpS = "Strength"
@@ -50,6 +50,7 @@ type Pool
 
 var array<Pool> bsl = array.new<Pool>()
 var array<Pool> ssl = array.new<Pool>()
+var array<line> sweptLines = array.new<line>()
 
 // ------------------------------------------------------------ Calculations -
 atr    = ta.atr(14)
@@ -84,17 +85,21 @@ f_sweep(array<Pool> pools, bool isHigh) =>
             Pool p = pools.get(i)
             bool taken = isHigh ? high > p.price : low < p.price
             if taken
-                if showSwept
+                if maxSwept > 0
                     p.ln.set_extend(extend.none)
                     p.ln.set_x2(bar_index)
                     p.ln.set_style(line.style_dotted)
                     p.ln.set_color(color.new(color.gray, 40))
                     p.ln.set_width(1)
+                    sweptLines.push(p.ln)
                 else
                     p.ln.delete()
                 p.lb.delete()
                 pools.remove(i)
                 swept += 1
+    while sweptLines.size() > maxSwept
+        line old = sweptLines.shift()
+        old.delete()
     swept
 
 // Add a swing to a side: merge into an existing pool if it is an equal high/low.

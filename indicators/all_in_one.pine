@@ -1,0 +1,660 @@
+//@version=6
+// All-in-One: Supply & Demand + RSI | Liquidity | MACD EMA Scalper | Support & Resistance
+// ---------------------------------------------------------------------------
+// Four modules in one indicator. Switch each one on or off in the "Modules"
+// section at the top of the settings. A module that is off draws nothing and
+// fires no alerts.
+//
+// 1. Supply & Demand + RSI : zones from strong swings. "S&D BUY / S&D SELL"
+//                            when price taps a zone and RSI confirms.
+// 2. Liquidity             : pools above highs (BSL) and below lows (SSL),
+//                            scored 0-100, with NEXT TARGET and MAIN MAGNET.
+// 3. MACD EMA Scalper      : "SCALP BUY / SCALP SELL" on the chart timeframe
+//                            (use 1M) in the direction of the 5M trend.
+// 4. Support & Resistance  : levels scored 0-100, strongest and weakest marked.
+//
+// Buy/sell signals print on bar close and do not repaint.
+indicator("All-in-One: S&D RSI + Liquidity + MACD EMA Scalper + S/R", shorttitle = "All-in-One", overlay = true, max_boxes_count = 200, max_lines_count = 500, max_labels_count = 500)
+
+// =============================================================== MODULES ===
+grpOn = "Modules (on / off)"
+sdOn = input.bool(true, "1. Supply & Demand + RSI", group = grpOn)
+lqOn = input.bool(true, "2. Liquidity pools", group = grpOn)
+scOn = input.bool(true, "3. MACD EMA scalper", group = grpOn)
+srOn = input.bool(true, "4. Support & Resistance", group = grpOn)
+
+// ================================================================ INPUTS ===
+grpSD = "1. Supply & Demand + RSI"
+sdSwingLen     = input.int(10, "Swing length", minval = 2, group = grpSD)
+sdDepartAtr    = input.float(1.5, "Min move away from zone (x ATR)", minval = 0.0, step = 0.1, group = grpSD)
+sdMinHeightAtr = input.float(0.25, "Min zone height (x ATR)", minval = 0.05, step = 0.05, group = grpSD)
+sdMaxHeightAtr = input.float(1.5, "Max zone height (x ATR)", minval = 0.1, step = 0.1, group = grpSD)
+sdMaxZones     = input.int(4, "Max active zones per side", minval = 1, maxval = 20, group = grpSD)
+sdMaxTests     = input.int(3, "Retire zone after this many tests", minval = 1, group = grpSD)
+sdRsiLen       = input.int(14, "RSI length", minval = 2, group = grpSD)
+sdRsiOS        = input.float(35, "RSI oversold level (buys)", minval = 1, maxval = 50, group = grpSD)
+sdRsiOB        = input.float(65, "RSI overbought level (sells)", minval = 50, maxval = 99, group = grpSD)
+sdRsiLook      = input.int(5, "RSI lookback (bars)", minval = 1, group = grpSD)
+sdRequireTurn  = input.bool(true, "RSI must be turning in signal direction", group = grpSD)
+sdNeedCandle   = input.bool(true, "Require rejection candle", group = grpSD)
+sdCooldown     = input.int(5, "Min bars between same-side signals", minval = 0, group = grpSD)
+sdDemandCol    = input.color(color.new(color.teal, 80), "Demand zone", group = grpSD)
+sdSupplyCol    = input.color(color.new(color.red, 80), "Supply zone", group = grpSD)
+
+grpLQ = "2. Liquidity pools"
+lqPivLen     = input.int(10, "Swing length", minval = 2, group = grpLQ)
+lqEqTolAtr   = input.float(0.15, "Equal highs/lows tolerance (x ATR)", minval = 0.0, step = 0.05, group = grpLQ)
+lqMaxPools   = input.int(8, "Max pools per side", minval = 2, maxval = 30, group = grpLQ)
+lqMaxSwept   = input.int(20, "Swept pools kept on chart (0 = none)", minval = 0, maxval = 100, group = grpLQ)
+lqShowMarks  = input.bool(true, "Mark sweeps on chart", group = grpLQ)
+lqAgeFull    = input.int(300, "Bars for full age score", minval = 10, group = grpLQ)
+lqStrongTh   = input.float(60, "Strong at or above", minval = 1, maxval = 100, group = grpLQ)
+lqWeakTh     = input.float(35, "Weak below", minval = 0, maxval = 99, group = grpLQ)
+lqTrendLen   = input.int(50, "Trend EMA length", minval = 2, group = grpLQ)
+lqTrendBoost = input.float(1.25, "Pull boost for pools in trend direction", minval = 1.0, step = 0.05, group = grpLQ)
+lqBslColor   = input.color(color.maroon, "Buy-side (above highs)", group = grpLQ)
+lqSslColor   = input.color(color.navy, "Sell-side (below lows)", group = grpLQ)
+lqShowTable  = input.bool(true, "Show table (top right)", group = grpLQ)
+
+grpSC = "3. MACD EMA scalper"
+scHtf         = input.timeframe("5", "Higher timeframe (trend filter)", group = grpSC, tooltip = "Run the indicator on a chart below this timeframe, e.g. 1M chart with 5M here.")
+scEmaFastLen  = input.int(9, "Fast EMA (chart timeframe)", minval = 1, group = grpSC)
+scEmaSlowLen  = input.int(21, "Slow EMA (chart timeframe)", minval = 2, group = grpSC)
+scHtfEmaLen   = input.int(50, "Trend EMA (higher timeframe)", minval = 2, group = grpSC)
+scMacdFast    = input.int(12, "MACD fast length", minval = 1, group = grpSC)
+scMacdSlow    = input.int(26, "MACD slow length", minval = 2, group = grpSC)
+scMacdSig     = input.int(9, "MACD signal length", minval = 1, group = grpSC)
+scNeedHtfMacd = input.bool(true, "Higher-timeframe MACD must agree", group = grpSC)
+scWindow      = input.int(3, "Entry window after MACD cross (bars)", minval = 0, group = grpSC)
+scNeedStack   = input.bool(true, "Fast EMA must be on the right side of slow EMA", group = grpSC)
+scShowLevels  = input.bool(true, "Draw stop and target for each signal", group = grpSC)
+scSlAtr       = input.float(1.5, "Stop distance (x ATR)", minval = 0.1, step = 0.1, group = grpSC)
+scRr          = input.float(1.5, "Reward : risk", minval = 0.1, step = 0.1, group = grpSC)
+scLvlBars     = input.int(15, "Stop/target line length (bars)", minval = 1, maxval = 200, group = grpSC)
+scShowEmas    = input.bool(true, "Show EMAs", group = grpSC)
+scShowBg      = input.bool(true, "Shade background by higher-timeframe trend", group = grpSC)
+scShowTable   = input.bool(true, "Show table (bottom left)", group = grpSC)
+
+grpSR = "4. Support & Resistance"
+srPivLen      = input.int(10, "Swing length", minval = 2, group = grpSR)
+srTolAtr      = input.float(0.3, "Merge tolerance (x ATR)", minval = 0.0, step = 0.05, group = grpSR)
+srMaxLevels   = input.int(12, "Max levels", minval = 2, maxval = 40, group = grpSR)
+srMaxAge      = input.int(1500, "Drop levels untouched for (bars)", minval = 50, group = grpSR)
+srRecencyBars = input.int(300, "Bars until recency score fades to zero", minval = 10, group = grpSR)
+srStrongTh    = input.float(60, "Strong at or above", minval = 1, maxval = 100, group = grpSR)
+srWeakTh      = input.float(35, "Weak below", minval = 0, maxval = 99, group = grpSR)
+srSupCol      = input.color(color.teal, "Support", group = grpSR)
+srResCol      = input.color(color.red, "Resistance", group = grpSR)
+srShowTable   = input.bool(true, "Show table (bottom right)", group = grpSR)
+
+grpV = "Labels"
+lblOffset = input.int(12, "Level label offset (bars)", minval = 1, maxval = 200, group = grpV)
+
+// ================================================================= TYPES ===
+type Zone
+    box   bx
+    float top
+    float bottom
+    int   born
+    int   tests
+    bool  inside
+
+type Pool
+    float price
+    int   born
+    int   touches
+    float volRatio
+    line  ln
+    label lb
+
+type Level
+    float price
+    int   born
+    int   lastTouch
+    int   touches
+    int   breaks
+    float volRatio
+    line  ln
+    label lb
+
+var array<Zone>  sdDemand = array.new<Zone>()
+var array<Zone>  sdSupply = array.new<Zone>()
+var array<Pool>  lqBsl    = array.new<Pool>()
+var array<Pool>  lqSsl    = array.new<Pool>()
+var array<line>  lqSwept  = array.new<line>()
+var array<line>  scLines  = array.new<line>()
+var array<Level> srLevels = array.new<Level>()
+
+// ========================================================== SHARED SERIES ===
+atr   = ta.atr(14)
+volMa = ta.sma(volume, 50)
+
+// ================================================ 1. SUPPLY & DEMAND + RSI ===
+sdRsi = ta.rsi(close, sdRsiLen)
+sdPh  = ta.pivothigh(high, sdSwingLen, sdSwingLen)
+sdPl  = ta.pivotlow(low, sdSwingLen, sdSwingLen)
+sdLowestAfter  = ta.lowest(low, sdSwingLen)
+sdHighestAfter = ta.highest(high, sdSwingLen)
+sdPivOpen      = open[sdSwingLen]
+sdPivClose     = close[sdSwingLen]
+sdRsiWasLow    = ta.lowest(sdRsi, sdRsiLook) <= sdRsiOS
+sdRsiWasHigh   = ta.highest(sdRsi, sdRsiLook) >= sdRsiOB
+sdRsiUp        = sdRsi > sdRsi[1]
+sdRsiDown      = sdRsi < sdRsi[1]
+
+sd_overlaps(array<Zone> zones, float top, float bottom) =>
+    bool hit = false
+    if zones.size() > 0
+        for i = 0 to zones.size() - 1
+            Zone z = zones.get(i)
+            if top >= z.bottom and bottom <= z.top
+                hit := true
+    hit
+
+sd_trim(array<Zone> zones) =>
+    int removed = 0
+    while zones.size() > sdMaxZones
+        Zone old = zones.shift()
+        old.bx.delete()
+        removed += 1
+    removed
+
+bool sdBuy  = false
+bool sdSell = false
+var int sdLastBuyBar  = na
+var int sdLastSellBar = na
+
+if sdOn and sdDemand.size() > 0
+    for i = sdDemand.size() - 1 to 0
+        Zone z = sdDemand.get(i)
+        if close < z.bottom or z.tests > sdMaxTests
+            z.bx.delete()
+            sdDemand.remove(i)
+        else if bar_index > z.born
+            bool touching = low <= z.top
+            if touching and not z.inside
+                z.tests := z.tests + 1
+                z.bx.set_text("Demand · test " + str.tostring(z.tests))
+            z.inside := touching
+            bool candleOk = not sdNeedCandle or close > open
+            bool rsiOk    = sdRsiWasLow and (not sdRequireTurn or sdRsiUp)
+            bool coolOk   = na(sdLastBuyBar) or bar_index - sdLastBuyBar >= sdCooldown
+            if touching and candleOk and rsiOk and coolOk and barstate.isconfirmed
+                sdBuy := true
+
+if sdOn and sdSupply.size() > 0
+    for i = sdSupply.size() - 1 to 0
+        Zone z = sdSupply.get(i)
+        if close > z.top or z.tests > sdMaxTests
+            z.bx.delete()
+            sdSupply.remove(i)
+        else if bar_index > z.born
+            bool touching = high >= z.bottom
+            if touching and not z.inside
+                z.tests := z.tests + 1
+                z.bx.set_text("Supply · test " + str.tostring(z.tests))
+            z.inside := touching
+            bool candleOk = not sdNeedCandle or close < open
+            bool rsiOk    = sdRsiWasHigh and (not sdRequireTurn or sdRsiDown)
+            bool coolOk   = na(sdLastSellBar) or bar_index - sdLastSellBar >= sdCooldown
+            if touching and candleOk and rsiOk and coolOk and barstate.isconfirmed
+                sdSell := true
+
+if sdBuy
+    sdLastBuyBar := bar_index
+if sdSell
+    sdLastSellBar := bar_index
+
+if sdOn and not na(sdPh) and not na(atr)
+    float zTop = sdPh
+    float h    = math.min(math.max(zTop - math.max(sdPivOpen, sdPivClose), sdMinHeightAtr * atr), sdMaxHeightAtr * atr)
+    float zBot = zTop - h
+    if zTop - sdLowestAfter >= sdDepartAtr * atr and close < zBot and not sd_overlaps(sdSupply, zTop, zBot)
+        box b = box.new(bar_index - sdSwingLen, zTop, bar_index, zBot, border_color = color.new(sdSupplyCol, 30), bgcolor = sdSupplyCol, extend = extend.right, text = "Supply · fresh", text_color = color.new(color.white, 20), text_size = size.small, text_halign = text.align_right)
+        sdSupply.push(Zone.new(b, zTop, zBot, bar_index, 0, false))
+        sd_trim(sdSupply)
+
+if sdOn and not na(sdPl) and not na(atr)
+    float zBot = sdPl
+    float h    = math.min(math.max(math.min(sdPivOpen, sdPivClose) - zBot, sdMinHeightAtr * atr), sdMaxHeightAtr * atr)
+    float zTop = zBot + h
+    if sdHighestAfter - zBot >= sdDepartAtr * atr and close > zTop and not sd_overlaps(sdDemand, zTop, zBot)
+        box b = box.new(bar_index - sdSwingLen, zTop, bar_index, zBot, border_color = color.new(sdDemandCol, 30), bgcolor = sdDemandCol, extend = extend.right, text = "Demand · fresh", text_color = color.new(color.white, 20), text_size = size.small, text_halign = text.align_right)
+        sdDemand.push(Zone.new(b, zTop, zBot, bar_index, 0, false))
+        sd_trim(sdDemand)
+
+// ====================================================== 2. LIQUIDITY POOLS ===
+lqEma    = ta.ema(close, lqTrendLen)
+lqPh     = ta.pivothigh(high, lqPivLen, lqPivLen)
+lqPl     = ta.pivotlow(low, lqPivLen, lqPivLen)
+lqPivVol = nz(volume[lqPivLen] / volMa[lqPivLen], 1.0)
+
+lq_score(Pool p) =>
+    float tPts = math.min(p.touches, 4) * 10.0
+    float aPts = math.min((bar_index - p.born) * 1.0 / lqAgeFull, 1.0) * 30.0
+    float vPts = math.min(p.volRatio, 3.0) * 10.0
+    tPts + aPts + vPts
+
+lq_pull(Pool p, float boost) =>
+    float dist = math.abs(p.price - close) / atr
+    lq_score(p) * boost / math.max(dist, 0.5)
+
+lq_desc(array<Pool> pools, int idx) =>
+    string s = "—"
+    if not na(idx) and pools.size() > 0
+        Pool p = pools.get(idx)
+        s := str.tostring(p.price, format.mintick) + "  (" + str.tostring(lq_score(p), "#") + ")"
+    s
+
+lq_sweep(array<Pool> pools, bool isHigh) =>
+    int swept = 0
+    if pools.size() > 0
+        for i = pools.size() - 1 to 0
+            Pool p = pools.get(i)
+            bool taken = isHigh ? high > p.price : low < p.price
+            if taken
+                if lqMaxSwept > 0
+                    p.ln.set_extend(extend.none)
+                    p.ln.set_x2(bar_index)
+                    p.ln.set_style(line.style_dotted)
+                    p.ln.set_color(color.new(color.gray, 40))
+                    p.ln.set_width(1)
+                    lqSwept.push(p.ln)
+                else
+                    p.ln.delete()
+                p.lb.delete()
+                pools.remove(i)
+                swept += 1
+    while lqSwept.size() > lqMaxSwept
+        line old = lqSwept.shift()
+        old.delete()
+    swept
+
+lq_add(array<Pool> pools, float price, bool isHigh, float vr) =>
+    bool merged = false
+    float tol = lqEqTolAtr * atr
+    if pools.size() > 0
+        for i = 0 to pools.size() - 1
+            Pool p = pools.get(i)
+            if not merged and math.abs(p.price - price) <= tol
+                p.touches  := p.touches + 1
+                p.price    := isHigh ? math.max(p.price, price) : math.min(p.price, price)
+                p.volRatio := math.max(p.volRatio, vr)
+                p.ln.set_y1(p.price)
+                p.ln.set_y2(p.price)
+                merged := true
+    if not merged
+        line l = line.new(bar_index - lqPivLen, price, bar_index, price, extend = extend.right, color = isHigh ? lqBslColor : lqSslColor, width = 1)
+        label b = label.new(bar_index, price, "", style = label.style_label_left, color = isHigh ? lqBslColor : lqSslColor, textcolor = color.white, size = size.small)
+        pools.push(Pool.new(price, bar_index - lqPivLen, 1, vr, l, b))
+        if pools.size() > lqMaxPools
+            int far = 0
+            float farDist = -1.0
+            for i = 0 to pools.size() - 1
+                Pool q = pools.get(i)
+                float d = math.abs(q.price - close)
+                if d > farDist
+                    farDist := d
+                    far := i
+            Pool dead = pools.remove(far)
+            dead.ln.delete()
+            dead.lb.delete()
+    merged
+
+lq_extremes(array<Pool> pools) =>
+    int sIdx = na
+    int wIdx = na
+    float sVal = na
+    float wVal = na
+    if pools.size() > 0
+        for i = 0 to pools.size() - 1
+            float sc = lq_score(pools.get(i))
+            if na(sVal) or sc > sVal
+                sVal := sc
+                sIdx := i
+            if na(wVal) or sc < wVal
+                wVal := sc
+                wIdx := i
+    [sIdx, wIdx, sVal]
+
+lq_bestPull(array<Pool> pools, float boost) =>
+    int idx = na
+    float best = na
+    if pools.size() > 0
+        for i = 0 to pools.size() - 1
+            float pv = lq_pull(pools.get(i), boost)
+            if na(best) or pv > best
+                best := pv
+                idx := i
+    [idx, best]
+
+lq_render(array<Pool> pools, bool isHigh, int sIdx, int wIdx, int nextIdx, int mainIdx) =>
+    int n = pools.size()
+    if n > 0
+        for i = 0 to n - 1
+            Pool p = pools.get(i)
+            float sc = lq_score(p)
+            bool isStrong = sc >= lqStrongTh
+            bool isWeak   = sc < lqWeakTh
+            string grade  = isStrong ? "STRONG" : isWeak ? "WEAK" : "MEDIUM"
+            color c = color.new(isHigh ? lqBslColor : lqSslColor, isStrong ? 0 : isWeak ? 60 : 30)
+            string txt = (isHigh ? "BSL " : "SSL ") + grade + " " + str.tostring(sc, "#")
+            if p.touches > 1
+                txt += " · EQ x" + str.tostring(p.touches)
+            if not na(sIdx) and i == sIdx
+                txt += " ★ strongest"
+            else if not na(wIdx) and i == wIdx
+                txt += " · weakest"
+            if not na(mainIdx) and i == mainIdx
+                txt += " ◆ MAIN MAGNET"
+            if not na(nextIdx) and i == nextIdx
+                txt += " ◄ NEXT TARGET"
+            p.ln.set_color(c)
+            p.ln.set_width(isStrong ? 3 : isWeak ? 1 : 2)
+            p.ln.set_style(line.style_dotted)
+            p.ln.set_x1(math.max(p.born, bar_index - 4500))
+            p.lb.set_xy(bar_index + lblOffset, p.price)
+            p.lb.set_text(txt)
+            p.lb.set_color(c)
+    n
+
+int lqBslTaken = 0
+int lqSslTaken = 0
+if lqOn
+    lqBslTaken := lq_sweep(lqBsl, true)
+    lqSslTaken := lq_sweep(lqSsl, false)
+    if not na(lqPh) and not na(atr)
+        lq_add(lqBsl, lqPh, true, lqPivVol)
+    if not na(lqPl) and not na(atr)
+        lq_add(lqSsl, lqPl, false, lqPivVol)
+
+bool lqTrendUp = close > lqEma
+
+var table lqTable = table.new(position.top_right, 2, 8, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+
+if lqOn and barstate.islast
+    [bS, bW, bSVal] = lq_extremes(lqBsl)
+    [sS, sW, sSVal] = lq_extremes(lqSsl)
+    [bN, bPull] = lq_bestPull(lqBsl, lqTrendUp ? lqTrendBoost : 1.0)
+    [sN, sPull] = lq_bestPull(lqSsl, lqTrendUp ? 1.0 : lqTrendBoost)
+
+    bool nextIsBsl = not na(bPull) and (na(sPull) or bPull >= sPull)
+    bool nextIsSsl = not na(sPull) and not nextIsBsl
+    bool mainIsBsl = not na(bSVal) and (na(sSVal) or bSVal >= sSVal)
+    bool mainIsSsl = not na(sSVal) and not mainIsBsl
+
+    int nb = lqBsl.size()
+    int ns = lqSsl.size()
+    lq_render(lqBsl, true, bS, nb > 1 ? bW : na, nextIsBsl ? bN : na, mainIsBsl ? bS : na)
+    lq_render(lqSsl, false, sS, ns > 1 ? sW : na, nextIsSsl ? sN : na, mainIsSsl ? sS : na)
+
+    if lqShowTable
+        string nextTxt = nextIsBsl ? "▲ BSL " + lq_desc(lqBsl, bN) : nextIsSsl ? "▼ SSL " + lq_desc(lqSsl, sN) : "—"
+        string mainTxt = mainIsBsl ? "▲ BSL " + lq_desc(lqBsl, bS) : mainIsSsl ? "▼ SSL " + lq_desc(lqSsl, sS) : "—"
+        table.cell(lqTable, 0, 0, "LIQUIDITY", text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 0, "price  (strength)", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 1, "Trend bias", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 1, lqTrendUp ? "Up" : "Down", text_color = lqTrendUp ? color.teal : color.red, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 2, "Next target", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 2, nextTxt, text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 3, "Main magnet", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 3, mainTxt, text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 4, "Strongest BSL", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 4, lq_desc(lqBsl, bS), text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 5, "Weakest BSL", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 5, lq_desc(lqBsl, bW), text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 6, "Strongest SSL", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 6, lq_desc(lqSsl, sS), text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 0, 7, "Weakest SSL", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(lqTable, 1, 7, lq_desc(lqSsl, sW), text_color = color.white, text_size = size.small, text_halign = text.align_left)
+
+bool lqBslSwept = lqBslTaken > 0
+bool lqSslSwept = lqSslTaken > 0
+
+// ===================================================== 3. MACD EMA SCALPER ===
+scEmaFast = ta.ema(close, scEmaFastLen)
+scEmaSlow = ta.ema(close, scEmaSlowLen)
+[scMacd, scSig, _] = ta.macd(close, scMacdFast, scMacdSlow, scMacdSig)
+
+sc_htf() =>
+    [m, s, _] = ta.macd(close, scMacdFast, scMacdSlow, scMacdSig)
+    float e = ta.ema(close, scHtfEmaLen)
+    [close[1], e[1], m[1], s[1]]
+
+[scHtfClose, scHtfEma, scHtfMacd, scHtfSig] = request.security(syminfo.tickerid, scHtf, sc_htf(), lookahead = barmerge.lookahead_on)
+
+bool scHtfBull = scHtfClose > scHtfEma and (not scNeedHtfMacd or scHtfMacd > scHtfSig)
+bool scHtfBear = scHtfClose < scHtfEma and (not scNeedHtfMacd or scHtfMacd < scHtfSig)
+
+bool scCrossUp = ta.crossover(scMacd, scSig)
+bool scCrossDn = ta.crossunder(scMacd, scSig)
+int scBarsUp   = ta.barssince(scCrossUp)
+int scBarsDn   = ta.barssince(scCrossDn)
+
+bool scLongSetup  = scHtfBull and scBarsUp <= scWindow and scMacd > scSig and close > scEmaFast and (not scNeedStack or scEmaFast > scEmaSlow)
+bool scShortSetup = scHtfBear and scBarsDn <= scWindow and scMacd < scSig and close < scEmaFast and (not scNeedStack or scEmaFast < scEmaSlow)
+
+var int scUsedLong  = na
+var int scUsedShort = na
+int scLongCrossBar  = bar_index - scBarsUp
+int scShortCrossBar = bar_index - scBarsDn
+
+bool scBuy  = scOn and barstate.isconfirmed and scLongSetup and (na(scUsedLong) or scLongCrossBar != scUsedLong)
+bool scSell = scOn and barstate.isconfirmed and scShortSetup and (na(scUsedShort) or scShortCrossBar != scUsedShort)
+
+if scBuy
+    scUsedLong := scLongCrossBar
+    if scShowLevels
+        float sl = close - scSlAtr * atr
+        float tp = close + (close - sl) * scRr
+        scLines.push(line.new(bar_index, sl, bar_index + scLvlBars, sl, color = color.red, style = line.style_dashed))
+        scLines.push(line.new(bar_index, tp, bar_index + scLvlBars, tp, color = color.teal, style = line.style_dashed))
+
+if scSell
+    scUsedShort := scShortCrossBar
+    if scShowLevels
+        float sl = close + scSlAtr * atr
+        float tp = close - (sl - close) * scRr
+        scLines.push(line.new(bar_index, sl, bar_index + scLvlBars, sl, color = color.red, style = line.style_dashed))
+        scLines.push(line.new(bar_index, tp, bar_index + scLvlBars, tp, color = color.teal, style = line.style_dashed))
+
+// Keep only the stop/target lines of the most recent signals.
+while scLines.size() > 60
+    line oldLine = scLines.shift()
+    oldLine.delete()
+
+var table scTable = table.new(position.bottom_left, 2, 3, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+if scOn and scShowTable and barstate.islast
+    bool tfOk = timeframe.in_seconds() < timeframe.in_seconds(scHtf)
+    table.cell(scTable, 0, 0, "SCALPER · HTF (" + scHtf + ") trend", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(scTable, 1, 0, scHtfBull ? "UP - buys only" : scHtfBear ? "DOWN - sells only" : "MIXED - stand aside", text_color = scHtfBull ? color.teal : scHtfBear ? color.red : color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(scTable, 0, 1, "Chart MACD", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(scTable, 1, 1, scMacd > scSig ? "Above signal" : "Below signal", text_color = scMacd > scSig ? color.teal : color.red, text_size = size.small, text_halign = text.align_left)
+    table.cell(scTable, 0, 2, "Chart timeframe", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(scTable, 1, 2, tfOk ? "OK" : "Switch to a chart below " + scHtf, text_color = tfOk ? color.teal : color.orange, text_size = size.small, text_halign = text.align_left)
+
+// ================================================= 4. SUPPORT & RESISTANCE ===
+srPrevClose = close[1]
+srPh        = ta.pivothigh(high, srPivLen, srPivLen)
+srPl        = ta.pivotlow(low, srPivLen, srPivLen)
+srPivVol    = nz(volume[srPivLen] / volMa[srPivLen], 1.0)
+
+sr_score(Level p) =>
+    float tPts = math.min(p.touches, 5) * 10.0
+    float rPts = (1.0 - math.min((bar_index - p.lastTouch) * 1.0 / srRecencyBars, 1.0)) * 30.0
+    float vPts = math.min(p.volRatio, 3.0) / 3.0 * 20.0
+    float pen  = math.min(p.breaks, 3) * 10.0
+    math.max(tPts + rPts + vPts - pen, 0.0)
+
+sr_desc(int idx) =>
+    string s = "—"
+    if not na(idx)
+        Level p = srLevels.get(idx)
+        s := str.tostring(p.price, format.mintick) + "  (" + str.tostring(sr_score(p), "#") + ", " + str.tostring(p.touches) + "x)"
+    s
+
+sr_add(float price, float vr) =>
+    bool merged = false
+    float tol = srTolAtr * atr
+    if srLevels.size() > 0
+        for i = 0 to srLevels.size() - 1
+            Level p = srLevels.get(i)
+            if not merged and math.abs(p.price - price) <= tol
+                p.price     := (p.price * p.touches + price) / (p.touches + 1)
+                p.touches   := p.touches + 1
+                p.lastTouch := bar_index
+                p.volRatio  := math.max(p.volRatio, vr)
+                p.ln.set_y1(p.price)
+                p.ln.set_y2(p.price)
+                merged := true
+    if not merged
+        line l = line.new(bar_index - srPivLen, price, bar_index, price, extend = extend.right, color = color.gray, width = 1)
+        label b = label.new(bar_index, price, "", style = label.style_label_left, color = color.gray, textcolor = color.white, size = size.small)
+        srLevels.push(Level.new(price, bar_index - srPivLen, bar_index, 1, 0, vr, l, b))
+        if srLevels.size() > srMaxLevels
+            int worst = 0
+            float worstSc = sr_score(srLevels.get(0))
+            for i = 0 to srLevels.size() - 2
+                float sc = sr_score(srLevels.get(i))
+                if sc < worstSc
+                    worstSc := sc
+                    worst := i
+            Level dead = srLevels.remove(worst)
+            dead.ln.delete()
+            dead.lb.delete()
+    merged
+
+bool srBrokeUp = false
+bool srBrokeDn = false
+
+if srOn and srLevels.size() > 0
+    for i = srLevels.size() - 1 to 0
+        Level p = srLevels.get(i)
+        if bar_index - p.lastTouch > srMaxAge
+            p.ln.delete()
+            p.lb.delete()
+            srLevels.remove(i)
+        else if (srPrevClose - p.price) * (close - p.price) < 0 and barstate.isconfirmed
+            if sr_score(p) >= srStrongTh
+                if close > p.price
+                    srBrokeUp := true
+                else
+                    srBrokeDn := true
+            p.breaks := p.breaks + 1
+
+if srOn and not na(srPh) and not na(atr)
+    sr_add(srPh, srPivVol)
+if srOn and not na(srPl) and not na(atr)
+    sr_add(srPl, srPivVol)
+
+var table srTable = table.new(position.bottom_right, 2, 7, bgcolor = color.new(color.black, 20), border_width = 1, border_color = color.new(color.gray, 60))
+
+if srOn and barstate.islast
+    int sStrong = na
+    int sWeak   = na
+    int sNear   = na
+    int rStrong = na
+    int rWeak   = na
+    int rNear   = na
+    float sStrongV = na
+    float sWeakV   = na
+    float rStrongV = na
+    float rWeakV   = na
+    float sNearD   = na
+    float rNearD   = na
+    int sCount = 0
+    int rCount = 0
+
+    if srLevels.size() > 0
+        for i = 0 to srLevels.size() - 1
+            Level p = srLevels.get(i)
+            float sc = sr_score(p)
+            float d  = math.abs(p.price - close)
+            if p.price < close
+                sCount += 1
+                if na(sStrongV) or sc > sStrongV
+                    sStrongV := sc
+                    sStrong  := i
+                if na(sWeakV) or sc < sWeakV
+                    sWeakV := sc
+                    sWeak  := i
+                if na(sNearD) or d < sNearD
+                    sNearD := d
+                    sNear  := i
+            else
+                rCount += 1
+                if na(rStrongV) or sc > rStrongV
+                    rStrongV := sc
+                    rStrong  := i
+                if na(rWeakV) or sc < rWeakV
+                    rWeakV := sc
+                    rWeak  := i
+                if na(rNearD) or d < rNearD
+                    rNearD := d
+                    rNear  := i
+
+        for i = 0 to srLevels.size() - 1
+            Level p = srLevels.get(i)
+            float sc = sr_score(p)
+            bool isSup    = p.price < close
+            bool isStrong = sc >= srStrongTh
+            bool isWeak   = sc < srWeakTh
+            string grade  = isStrong ? "STRONG" : isWeak ? "WEAK" : "MEDIUM"
+            color c = color.new(isSup ? srSupCol : srResCol, isStrong ? 0 : isWeak ? 60 : 30)
+            string txt = (isSup ? "S " : "R ") + grade + " " + str.tostring(sc, "#") + " · " + str.tostring(p.touches) + "x"
+            if p.breaks > 0
+                txt += " · broken " + str.tostring(p.breaks) + "x"
+            bool isTop = isSup ? (not na(sStrong) and i == sStrong) : (not na(rStrong) and i == rStrong)
+            bool isBot = isSup ? (sCount > 1 and i == sWeak) : (rCount > 1 and i == rWeak)
+            if isTop
+                txt += isSup ? " ★ strongest support" : " ★ strongest resistance"
+            else if isBot
+                txt += isSup ? " · weakest support" : " · weakest resistance"
+            p.ln.set_color(c)
+            p.ln.set_width(isStrong ? 3 : isWeak ? 1 : 2)
+            p.ln.set_style(isWeak ? line.style_dashed : line.style_solid)
+            p.ln.set_x1(math.max(p.born, bar_index - 4500))
+            p.lb.set_xy(bar_index + lblOffset, p.price)
+            p.lb.set_text(txt)
+            p.lb.set_color(c)
+
+    if srShowTable
+        table.cell(srTable, 0, 0, "SUPPORT / RESISTANCE", text_color = color.white, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 0, "price  (strength, touches)", text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 0, 1, "Strongest resistance", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 1, sr_desc(rStrong), text_color = srResCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 0, 2, "Weakest resistance", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 2, sr_desc(rWeak), text_color = srResCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 0, 3, "Nearest resistance", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 3, sr_desc(rNear), text_color = srResCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 0, 4, "Nearest support", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 4, sr_desc(sNear), text_color = srSupCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 0, 5, "Strongest support", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 5, sr_desc(sStrong), text_color = srSupCol, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 0, 6, "Weakest support", text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+        table.cell(srTable, 1, 6, sr_desc(sWeak), text_color = srSupCol, text_size = size.small, text_halign = text.align_left)
+
+// ================================================================ OUTPUT ===
+// Scalper EMAs and background
+plot(scOn and scShowEmas ? scEmaFast : na, title = "Scalper fast EMA", color = color.orange, linewidth = 1)
+plot(scOn and scShowEmas ? scEmaSlow : na, title = "Scalper slow EMA", color = color.blue, linewidth = 1)
+plot(scOn and scShowEmas ? scHtfEma : na, title = "Scalper HTF trend EMA", color = color.new(color.gray, 20), linewidth = 2, style = plot.style_stepline)
+bgcolor(scOn and scShowBg ? (scHtfBull ? color.new(color.teal, 92) : scHtfBear ? color.new(color.red, 92) : na) : na, title = "Scalper HTF trend")
+
+// Signals
+plotshape(sdBuy, title = "S&D buy", style = shape.labelup, location = location.belowbar, color = color.teal, text = "S&D BUY", textcolor = color.white, size = size.small)
+plotshape(sdSell, title = "S&D sell", style = shape.labeldown, location = location.abovebar, color = color.red, text = "S&D SELL", textcolor = color.white, size = size.small)
+plotshape(scBuy, title = "Scalp buy", style = shape.triangleup, location = location.belowbar, color = color.lime, text = "SCALP BUY", textcolor = color.lime, size = size.tiny)
+plotshape(scSell, title = "Scalp sell", style = shape.triangledown, location = location.abovebar, color = color.fuchsia, text = "SCALP SELL", textcolor = color.fuchsia, size = size.tiny)
+plotshape(lqShowMarks and lqBslSwept, title = "BSL swept", style = shape.xcross, location = location.abovebar, color = lqBslColor, size = size.tiny)
+plotshape(lqShowMarks and lqSslSwept, title = "SSL swept", style = shape.xcross, location = location.belowbar, color = lqSslColor, size = size.tiny)
+
+// Alerts
+alertcondition(sdBuy, title = "S&D Buy", message = "Demand zone tap with RSI confirmation - BUY")
+alertcondition(sdSell, title = "S&D Sell", message = "Supply zone tap with RSI confirmation - SELL")
+alertcondition(scBuy, title = "Scalp Buy", message = "MACD EMA Scalper: BUY (HTF trend up, MACD cross up)")
+alertcondition(scSell, title = "Scalp Sell", message = "MACD EMA Scalper: SELL (HTF trend down, MACD cross down)")
+alertcondition(lqBslSwept, title = "Buy-side liquidity swept", message = "Buy-side liquidity (above highs) was swept")
+alertcondition(lqSslSwept, title = "Sell-side liquidity swept", message = "Sell-side liquidity (below lows) was swept")
+alertcondition(srBrokeUp, title = "Strong resistance broken", message = "Price closed above a STRONG resistance level")
+alertcondition(srBrokeDn, title = "Strong support broken", message = "Price closed below a STRONG support level")
