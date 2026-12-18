@@ -1,0 +1,272 @@
+//@version=5
+// SMT + CISD Alerts (1H / 4H / Daily)
+//
+// Fires a signal when an SMT divergence between the chart symbol and a
+// correlated symbol is followed by a CISD (Change in State of Delivery)
+// on the 1H, 4H or Daily timeframe.
+//
+// Non-repainting: every higher-timeframe value is taken from the last
+// CLOSED bar of that timeframe, so a signal never appears and then vanishes.
+indicator("SMT + CISD Alerts (1H / 4H / D)", shorttitle = "SMT+CISD", overlay = true, max_labels_count = 500)
+
+// ───────────────────────── Inputs ─────────────────────────
+string GRP_TF  = "Timeframes"
+bool   use1H   = input.bool(true, "1H", inline = "tf", group = GRP_TF)
+bool   use4H   = input.bool(true, "4H", inline = "tf", group = GRP_TF)
+bool   useD    = input.bool(true, "Daily", inline = "tf", group = GRP_TF)
+
+string GRP_SMT = "SMT"
+string manualSym = input.symbol("", "Comparison symbol (empty = automatic)", group = GRP_SMT, tooltip = "Automatic pairs: XAUUSD with XAGUSD, NASDAQ with S&P 500, EURUSD with GBPUSD, AUDUSD with NZDUSD, USDJPY with USDCHF, USDCAD with DXY.")
+bool   manualInv = input.bool(false, "Manual symbol is inversely correlated", group = GRP_SMT, tooltip = "Turn on when your manual comparison symbol moves opposite to the chart, for example EURUSD against DXY.")
+bool   fxUseDxy  = input.bool(false, "Forex: compare with DXY instead of the paired currency", group = GRP_SMT)
+int    pivLeft   = input.int(3, "Swing length, left bars", minval = 1, group = GRP_SMT)
+int    pivRight  = input.int(2, "Swing length, right bars", minval = 1, group = GRP_SMT, tooltip = "Bars needed after a swing to confirm it. Smaller is faster, larger is stricter.")
+
+string GRP_SIG = "Signal"
+int    maxBars   = input.int(10, "Max bars from SMT swing to CISD", minval = 1, group = GRP_SIG, tooltip = "Counted in bars of the signal timeframe. The CISD must close within this many bars after the SMT swing.")
+bool   showSmt   = input.bool(false, "Also mark SMT on its own (no CISD yet)", group = GRP_SIG)
+bool   showTable = input.bool(true, "Show status table", group = GRP_SIG)
+color  bullCol   = input.color(color.new(#089981, 0), "Bullish", inline = "c", group = GRP_SIG)
+color  bearCol   = input.color(color.new(#f23645, 0), "Bearish", inline = "c", group = GRP_SIG)
+
+// ─────────────────── Automatic comparison symbol ───────────────────
+string tk   = str.upper(syminfo.ticker)
+string pre  = syminfo.prefix + ":"
+string root = str.upper(syminfo.root)
+
+bool isUsdQuote = str.contains(tk, "EURUSD") or str.contains(tk, "GBPUSD") or str.contains(tk, "AUDUSD") or str.contains(tk, "NZDUSD")
+bool isUsdBase  = str.contains(tk, "USDJPY") or str.contains(tk, "USDCHF") or str.contains(tk, "USDCAD")
+bool fxDxy      = fxUseDxy and (isUsdQuote or isUsdBase)
+
+string autoSym =
+     fxDxy                         ? "TVC:DXY" :
+     str.contains(tk, "XAU")       ? pre + str.replace(tk, "XAU", "XAG", 0) :
+     str.contains(tk, "XAG")       ? pre + str.replace(tk, "XAG", "XAU", 0) :
+     tk == "GOLD"                  ? pre + "SILVER" :
+     tk == "SILVER"                ? pre + "GOLD" :
+     root == "GC"                  ? pre + str.replace(tk, "GC", "SI", 0) :
+     root == "SI"                  ? pre + str.replace(tk, "SI", "GC", 0) :
+     str.contains(tk, "NAS100")    ? pre + str.replace(tk, "NAS100", "SPX500", 0) :
+     str.contains(tk, "SPX500")    ? pre + str.replace(tk, "SPX500", "NAS100", 0) :
+     str.contains(tk, "US100")     ? pre + str.replace(tk, "US100", "US500", 0) :
+     str.contains(tk, "USTEC")     ? pre + str.replace(tk, "USTEC", "US500", 0) :
+     str.contains(tk, "US500")     ? pre + str.replace(tk, "US500", "US100", 0) :
+     root == "MNQ"                 ? pre + str.replace(tk, "MNQ", "MES", 0) :
+     root == "MES"                 ? pre + str.replace(tk, "MES", "MNQ", 0) :
+     root == "NQ"                  ? pre + str.replace(tk, "NQ", "ES", 0) :
+     root == "ES"                  ? pre + str.replace(tk, "ES", "NQ", 0) :
+     tk == "NDX"                   ? "SP:SPX" :
+     tk == "SPX"                   ? "NASDAQ:NDX" :
+     str.contains(tk, "EURUSD")    ? pre + str.replace(tk, "EURUSD", "GBPUSD", 0) :
+     str.contains(tk, "GBPUSD")    ? pre + str.replace(tk, "GBPUSD", "EURUSD", 0) :
+     str.contains(tk, "AUDUSD")    ? pre + str.replace(tk, "AUDUSD", "NZDUSD", 0) :
+     str.contains(tk, "NZDUSD")    ? pre + str.replace(tk, "NZDUSD", "AUDUSD", 0) :
+     str.contains(tk, "USDJPY")    ? pre + str.replace(tk, "USDJPY", "USDCHF", 0) :
+     str.contains(tk, "USDCHF")    ? pre + str.replace(tk, "USDCHF", "USDJPY", 0) :
+     str.contains(tk, "USDCAD")    ? "TVC:DXY" :
+     ""
+
+bool   useManual = manualSym != ""
+string cmpSym    = useManual ? manualSym : autoSym
+// DXY moves opposite to pairs quoted in USD (EURUSD, GBPUSD, AUDUSD, NZDUSD).
+bool   inverse   = useManual ? manualInv : (fxDxy and isUsdQuote)
+bool   hasCmp    = cmpSym != ""
+
+// ─────────────── Higher-timeframe building blocks ───────────────
+// CISD: close back through the open of the first candle of the latest
+// run of opposite-colour candles.
+f_cisd() =>
+    var float downRunOpen = na
+    var float upRunOpen   = na
+    bool isDown = close < open
+    bool isUp   = close > open
+    bool bull = false
+    bool bear = false
+    if not na(downRunOpen) and isUp and close > downRunOpen
+        bull := true
+        downRunOpen := na
+    if not na(upRunOpen) and isDown and close < upRunOpen
+        bear := true
+        upRunOpen := na
+    if isDown and not (close[1] < open[1])
+        downRunOpen := open
+    if isUp and not (close[1] > open[1])
+        upRunOpen := open
+    [bull, bear]
+
+// Chart symbol, evaluated on the signal timeframe. Everything is offset
+// by one bar so only closed bars are ever read.
+f_main() =>
+    float ph = ta.pivothigh(high, pivLeft, pivRight)
+    float pl = ta.pivotlow(low, pivLeft, pivRight)
+    [cBull, cBear] = f_cisd()
+    [ph[1], pl[1], cBull[1], cBear[1], bar_index[1], time[1], high[1], low[1]]
+
+// Comparison symbol: its extreme around the same swing window.
+f_cmp() =>
+    int   win = pivRight * 2 + 1
+    float hi  = ta.highest(high, win)
+    float lo  = ta.lowest(low, win)
+    [hi[1], lo[1]]
+
+// ───────────────────── SMT + CISD state machine ─────────────────────
+f_tf(simple string tf) =>
+    bool tfOk = timeframe.in_seconds(tf) >= timeframe.in_seconds(timeframe.period)
+    [ph, pl, cisdBull, cisdBear, hbi, htime, hh, hl] = request.security(syminfo.tickerid, tf, f_main(), lookahead = barmerge.lookahead_on)
+    [rawHi, rawLo] = request.security(hasCmp ? cmpSym : syminfo.tickerid, tf, f_cmp(), lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+    float cHi = inverse ? -rawLo : rawHi
+    float cLo = inverse ? -rawHi : rawLo
+
+    var float prevPH = na
+    var float prevCH = na
+    var float prevPL = na
+    var float prevCL = na
+    var int   bullSmtBar = na
+    var float bullSmtLvl = na
+    var bool  bullFired  = false
+    var int   bearSmtBar = na
+    var float bearSmtLvl = na
+    var bool  bearFired  = false
+    var int   lastBullCisd = na
+    var int   lastBearCisd = na
+
+    bool bullSig = false
+    bool bearSig = false
+    bool bullSmt = false
+    bool bearSmt = false
+    bool newBar  = ta.change(htime) != 0
+
+    if tfOk and hasCmp and newBar
+        if cisdBull
+            lastBullCisd := hbi
+        if cisdBear
+            lastBearCisd := hbi
+
+        // An SMT is void once price trades through its swing.
+        if not na(bullSmtLvl) and hl < bullSmtLvl
+            bullSmtBar := na
+            bullSmtLvl := na
+        if not na(bearSmtLvl) and hh > bearSmtLvl
+            bearSmtBar := na
+            bearSmtLvl := na
+
+        // Bullish SMT at a swing low: one symbol takes the previous low, the other does not.
+        if not na(pl) and not na(cLo)
+            if not na(prevPL) and not na(prevCL)
+                if (pl < prevPL) != (cLo < prevCL)
+                    bullSmt    := true
+                    bullSmtBar := hbi - pivRight
+                    bullSmtLvl := pl
+                    bullFired  := false
+            prevPL := pl
+            prevCL := cLo
+
+        // Bearish SMT at a swing high.
+        if not na(ph) and not na(cHi)
+            if not na(prevPH) and not na(prevCH)
+                if (ph > prevPH) != (cHi > prevCH)
+                    bearSmt    := true
+                    bearSmtBar := hbi - pivRight
+                    bearSmtLvl := ph
+                    bearFired  := false
+            prevPH := ph
+            prevCH := cHi
+
+        // Signal: CISD closes after the SMT swing, within the allowed window.
+        if not na(bullSmtBar) and not bullFired and not na(lastBullCisd)
+            if lastBullCisd > bullSmtBar and lastBullCisd - bullSmtBar <= maxBars
+                bullSig   := true
+                bullFired := true
+        if not na(bearSmtBar) and not bearFired and not na(lastBearCisd)
+            if lastBearCisd > bearSmtBar and lastBearCisd - bearSmtBar <= maxBars
+                bearSig   := true
+                bearFired := true
+
+        // Expire an SMT that never got its CISD.
+        if not na(bullSmtBar) and hbi - bullSmtBar > maxBars
+            bullSmtBar := na
+            bullSmtLvl := na
+        if not na(bearSmtBar) and hbi - bearSmtBar > maxBars
+            bearSmtBar := na
+            bearSmtLvl := na
+
+    bool bullWait = not na(bullSmtBar) and not bullFired
+    bool bearWait = not na(bearSmtBar) and not bearFired
+    [bullSig, bearSig, bullSmt, bearSmt, bullWait, bearWait, tfOk]
+
+[bull1, bear1, bSmt1, sSmt1, bWait1, sWait1, ok1] = f_tf("60")
+[bull4, bear4, bSmt4, sSmt4, bWait4, sWait4, ok4] = f_tf("240")
+[bullD, bearD, bSmtD, sSmtD, bWaitD, sWaitD, okD] = f_tf("D")
+
+bool b1 = use1H and bull1
+bool s1 = use1H and bear1
+bool b4 = use4H and bull4
+bool s4 = use4H and bear4
+bool bD = useD and bullD
+bool sD = useD and bearD
+
+// ───────────────────────── Drawing ─────────────────────────
+f_mark(bool cond, bool isBull, string txt, bool strong) =>
+    if cond
+        color  col = isBull ? bullCol : bearCol
+        label.new(bar_index, isBull ? low : high, txt,
+             yloc = isBull ? yloc.belowbar : yloc.abovebar,
+             style = isBull ? label.style_label_up : label.style_label_down,
+             color = strong ? col : color.new(col, 70),
+             textcolor = strong ? color.white : col,
+             size = strong ? size.small : size.tiny)
+
+f_mark(b1, true,  "SMT+CISD\n1H", true)
+f_mark(s1, false, "SMT+CISD\n1H", true)
+f_mark(b4, true,  "SMT+CISD\n4H", true)
+f_mark(s4, false, "SMT+CISD\n4H", true)
+f_mark(bD, true,  "SMT+CISD\nD",  true)
+f_mark(sD, false, "SMT+CISD\nD",  true)
+
+f_mark(showSmt and use1H and bSmt1 and not b1, true,  "SMT 1H", false)
+f_mark(showSmt and use1H and sSmt1 and not s1, false, "SMT 1H", false)
+f_mark(showSmt and use4H and bSmt4 and not b4, true,  "SMT 4H", false)
+f_mark(showSmt and use4H and sSmt4 and not s4, false, "SMT 4H", false)
+f_mark(showSmt and useD and bSmtD and not bD, true,  "SMT D", false)
+f_mark(showSmt and useD and sSmtD and not sD, false, "SMT D", false)
+
+// Status table
+f_state(bool on, bool ok, bool bWait, bool sWait) =>
+    not on ? "off" : not ok ? "chart TF too high" : bWait and sWait ? "SMT both sides, waiting CISD" : bWait ? "Bullish SMT, waiting CISD" : sWait ? "Bearish SMT, waiting CISD" : "no setup"
+
+f_stateCol(bool bWait, bool sWait) =>
+    bWait and not sWait ? bullCol : sWait and not bWait ? bearCol : chart.fg_color
+
+var table tb = table.new(position.top_right, 2, 4, bgcolor = color.new(chart.bg_color, 10), border_width = 1, border_color = color.new(chart.fg_color, 80))
+if showTable and barstate.islast
+    table.cell(tb, 0, 0, "SMT vs", text_color = chart.fg_color, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 0, hasCmp ? cmpSym + (inverse ? " (inverse)" : "") : "No pair found, set one in settings", text_color = hasCmp ? chart.fg_color : bearCol, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 1, "1H", text_color = chart.fg_color, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 1, f_state(use1H, ok1, bWait1, sWait1), text_color = f_stateCol(bWait1, sWait1), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 2, "4H", text_color = chart.fg_color, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 2, f_state(use4H, ok4, bWait4, sWait4), text_color = f_stateCol(bWait4, sWait4), text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 0, 3, "Daily", text_color = chart.fg_color, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, 3, f_state(useD, okD, bWaitD, sWaitD), text_color = f_stateCol(bWaitD, sWaitD), text_size = size.small, text_halign = text.align_left)
+
+// ───────────────────────── Alerts ─────────────────────────
+// Option A: one alert for everything. Create an alert on this indicator
+// and choose "Any alert() function call".
+f_alert(bool cond, string side, string tfName) =>
+    if cond
+        alert(side + " SMT + CISD on " + tfName + " | " + syminfo.ticker + " vs " + cmpSym, alert.freq_once_per_bar)
+
+f_alert(b1, "Bullish", "1H")
+f_alert(s1, "Bearish", "1H")
+f_alert(b4, "Bullish", "4H")
+f_alert(s4, "Bearish", "4H")
+f_alert(bD, "Bullish", "Daily")
+f_alert(sD, "Bearish", "Daily")
+
+// Option B: separate alerts you can pick from the Condition list.
+alertcondition(b1 or s1 or b4 or s4 or bD or sD, "SMT + CISD: any timeframe", "SMT + CISD on {{ticker}}")
+alertcondition(b1, "SMT + CISD: 1H bullish", "Bullish SMT + CISD on 1H, {{ticker}}")
+alertcondition(s1, "SMT + CISD: 1H bearish", "Bearish SMT + CISD on 1H, {{ticker}}")
+alertcondition(b4, "SMT + CISD: 4H bullish", "Bullish SMT + CISD on 4H, {{ticker}}")
+alertcondition(s4, "SMT + CISD: 4H bearish", "Bearish SMT + CISD on 4H, {{ticker}}")
+alertcondition(bD, "SMT + CISD: Daily bullish", "Bullish SMT + CISD on Daily, {{ticker}}")
+alertcondition(sD, "SMT + CISD: Daily bearish", "Bearish SMT + CISD on Daily, {{ticker}}")
