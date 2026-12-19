@@ -1,8 +1,8 @@
 //@version=6
-indicator("SMT + CISD Alerts (1H / 4H / Daily)", "SMT+CISD", overlay = true, max_labels_count = 500)
+indicator("SMT + CISD Alerts (1H / 4H / Daily)", "SMT+CISD", overlay = true, max_labels_count = 500, max_lines_count = 500, max_boxes_count = 500)
 
 // ───────────────────────── Inputs ─────────────────────────
-compSym = input.symbol("CME_MINI:ES1!", "Correlated symbol (for SMT)")
+compSym = input.symbol("OANDA:XAGUSD", "Correlated symbol (for SMT)")
 inverse = input.bool(false, "Correlated symbol is inversely correlated (e.g. DXY vs EURUSD)")
 pivL    = input.int(3, "Swing strength: bars left", minval = 1)
 pivR    = input.int(2, "Swing strength: bars right", minval = 1)
@@ -11,11 +11,15 @@ maxBars = input.int(10, "Max bars from SMT swing to CISD", minval = 1)
 use1H   = input.bool(true, "1H", inline = "tf")
 use4H   = input.bool(true, "4H", inline = "tf")
 useD    = input.bool(true, "Daily", inline = "tf")
-showLbl = input.bool(true, "Show labels on chart")
+rr      = input.float(2.0, "Take profit (risk multiples)", minval = 0.1, step = 0.5, group = "Position")
+posBars = input.int(12, "Position box length (bars)", minval = 1, group = "Position")
+showPos = input.bool(true, "Show buy / sell position", group = "Position")
+bullCol = input.color(color.teal, "Bullish", inline = "c", group = "Style")
+bearCol = input.color(color.red, "Bearish", inline = "c", group = "Style")
 
 // ─────────────── Per-symbol, per-timeframe state ───────────────
 // Runs inside request.security. Returns the last two swing lows/highs (price + bar time)
-// and the bar time of the latest bullish / bearish CISD.
+// and the details of the latest bullish / bearish CISD candle.
 // Everything is offset by one bar so only closed higher-timeframe bars are used (no repaint).
 f_state() =>
     var float pl0 = na
@@ -40,33 +44,86 @@ f_state() =>
         phT0 := time[pivR]
 
     // CISD: close back through the open of the latest run of opposite candles
-    var float bullLvl = na
+    var float bullLvl = na      // open of the first candle of the current down run
+    var int bullLvlT = na
+    var float bullLeg = na      // lowest low since that run started
     var float bearLvl = na
+    var int bearLvlT = na
+    var float bearLeg = na
+    // Latest confirmed CISD: candle time, candle close, broken level, level start time, leg extreme
     var int bullT = na
+    var float bullC = na
+    var float bullL = na
+    var int bullLT = na
+    var float bullX = na
     var int bearT = na
+    var float bearC = na
+    var float bearL = na
+    var int bearLT = na
+    var float bearX = na
+
     bool isBear = close < open
     bool isBull = close > open
     if isBear and not isBear[1]
         bullLvl := open
+        bullLvlT := time
+        bullLeg := low
     if isBull and not isBull[1]
         bearLvl := open
+        bearLvlT := time
+        bearLeg := high
+    if not na(bullLvl)
+        bullLeg := math.min(bullLeg, low)
+    if not na(bearLvl)
+        bearLeg := math.max(bearLeg, high)
     if not na(bullLvl) and close > bullLvl
         bullT := time
+        bullC := close
+        bullL := bullLvl
+        bullLT := bullLvlT
+        bullX := bullLeg
         bullLvl := na
     if not na(bearLvl) and close < bearLvl
         bearT := time
+        bearC := close
+        bearL := bearLvl
+        bearLT := bearLvlT
+        bearX := bearLeg
         bearLvl := na
 
-    [pl0[1], pl1[1], plT0[1], plT1[1], ph0[1], ph1[1], phT0[1], phT1[1], bullT[1], bearT[1]]
+    [pl0[1], pl1[1], plT0[1], plT1[1], ph0[1], ph1[1], phT0[1], phT1[1], bullT[1], bullC[1], bullL[1], bullLT[1], bullX[1], bearT[1], bearC[1], bearL[1], bearLT[1], bearX[1]]
+
+// ───────────────────────── Drawing ─────────────────────────
+f_draw(bool isLong, string tfName, int tfMs, int swT1, float sw1, int swT0, float sw0, int cisdT, float cisdC, float cisdL, int cisdLT, float stop) =>
+    color c = isLong ? bullCol : bearCol
+    string comp = syminfo.ticker(compSym)
+    // SMT line between the two swings on this chart
+    line.new(swT1, sw1, swT0, sw0, xloc = xloc.bar_time, color = c, width = 2)
+    label.new(swT0, sw0, tfName + " SMT vs " + comp, xloc = xloc.bar_time, style = isLong ? label.style_label_up : label.style_label_down, color = color.new(c, 100), textcolor = c, size = size.small)
+    // CISD level (dashed) ending on the CISD candle
+    line.new(cisdLT, cisdL, cisdT, cisdL, xloc = xloc.bar_time, color = c, style = line.style_dashed, width = 1)
+    label.new(cisdT, cisdC, tfName + " CISD", xloc = xloc.bar_time, style = isLong ? label.style_label_down : label.style_label_up, color = c, textcolor = color.white, size = size.small)
+    // Position from the CISD candle close
+    float risk = math.abs(cisdC - stop)
+    float tp = isLong ? cisdC + rr * risk : cisdC - rr * risk
+    if showPos and risk > 0
+        int right = cisdT + posBars * tfMs
+        box.new(cisdT, math.max(cisdC, tp), right, math.min(cisdC, tp), xloc = xloc.bar_time, border_color = color.new(color.green, 40), bgcolor = color.new(color.green, 82), text = "TP " + str.tostring(tp, format.mintick), text_color = color.white, text_size = size.small, text_halign = text.align_right, text_valign = isLong ? text.align_top : text.align_bottom)
+        box.new(cisdT, math.max(cisdC, stop), right, math.min(cisdC, stop), xloc = xloc.bar_time, border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 82), text = "SL " + str.tostring(stop, format.mintick), text_color = color.white, text_size = size.small, text_halign = text.align_right, text_valign = isLong ? text.align_bottom : text.align_top)
+        line.new(cisdT, cisdC, right, cisdC, xloc = xloc.bar_time, color = color.white, width = 1)
+        label.new(right, cisdC, (isLong ? "BUY " : "SELL ") + str.tostring(cisdC, format.mintick), xloc = xloc.bar_time, style = label.style_label_left, color = c, textcolor = color.white, size = size.small)
+    tp
 
 // ───────────────────── Signal per timeframe ─────────────────────
 f_signal(simple string tf, simple string tfName, simple bool enabled) =>
-    [aPl0, aPl1, aPlT0, aPlT1, aPh0, aPh1, aPhT0, aPhT1, aBullT, aBearT] = request.security(syminfo.tickerid, tf, f_state(), lookahead = barmerge.lookahead_on)
-    [bPl0, bPl1, bPlT0, bPlT1, bPh0, bPh1, bPhT0, bPhT1, bBullT, bBearT] = request.security(compSym, tf, f_state(), lookahead = barmerge.lookahead_on)
+    [aPl0, aPl1, aPlT0, aPlT1, aPh0, aPh1, aPhT0, aPhT1, aBullT, aBullC, aBullL, aBullLT, aBullX, aBearT, aBearC, aBearL, aBearLT, aBearX] = request.security(syminfo.tickerid, tf, f_state(), lookahead = barmerge.lookahead_on)
+    [bPl0, bPl1, bPlT0, bPlT1, bPh0, bPh1, bPhT0, bPhT1, _, _, _, _, _, _, _, _, _, _] = request.security(compSym, tf, f_state(), lookahead = barmerge.lookahead_on)
 
     int tfMs = timeframe.in_seconds(tf) * 1000
     int tolMs = tolBars * tfMs
     int winMs = maxBars * tfMs
+    // A timeframe lower than the chart's cannot be read reliably, so it is switched off
+    bool active = enabled and timeframe.in_seconds(tf) >= timeframe.in_seconds()
 
     // The correlated symbol's swings that should line up with this chart's lows / highs
     float cL0 = inverse ? bPh0 : bPl0
@@ -99,18 +156,18 @@ f_signal(simple string tf, simple string tfName, simple bool enabled) =>
     // Fire once per SMT swing
     var int firedBull = na
     var int firedBear = na
-    bool bull = enabled and bullOK and (na(firedBull) or firedBull != aPlT0)
-    bool bear = enabled and bearOK and (na(firedBear) or firedBear != aPhT0)
+    bool bull = active and bullOK and (na(firedBull) or firedBull != aPlT0)
+    bool bear = active and bearOK and (na(firedBear) or firedBear != aPhT0)
     if bull
         firedBull := aPlT0
-        alert(tfName + " BULLISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ")", alert.freq_once_per_bar)
-        if showLbl
-            label.new(bar_index, low, tfName + "\nSMT+CISD", yloc = yloc.belowbar, style = label.style_label_up, color = color.new(color.teal, 0), textcolor = color.white, size = size.small)
+        float sl = math.min(aPl0, aBullX)
+        float tp = f_draw(true, tfName, tfMs, aPlT1, aPl1, aPlT0, aPl0, aBullT, aBullC, aBullL, aBullLT, sl)
+        alert(tfName + " BULLISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ") | BUY " + str.tostring(aBullC, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar)
     if bear
         firedBear := aPhT0
-        alert(tfName + " BEARISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ")", alert.freq_once_per_bar)
-        if showLbl
-            label.new(bar_index, high, tfName + "\nSMT+CISD", yloc = yloc.abovebar, style = label.style_label_down, color = color.new(color.red, 0), textcolor = color.white, size = size.small)
+        float sl = math.max(aPh0, aBearX)
+        float tp = f_draw(false, tfName, tfMs, aPhT1, aPh1, aPhT0, aPh0, aBearT, aBearC, aBearL, aBearLT, sl)
+        alert(tfName + " BEARISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ") | SELL " + str.tostring(aBearC, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar)
     [bull, bear]
 
 [bull1H, bear1H] = f_signal("60", "1H", use1H)
