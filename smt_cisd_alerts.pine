@@ -16,6 +16,7 @@ posBars = input.int(12, "Position box length (bars)", minval = 1, group = "Posit
 showPos = input.bool(true, "Show buy / sell position", group = "Position")
 bullCol = input.color(color.teal, "Bullish", inline = "c", group = "Style")
 bearCol = input.color(color.red, "Bearish", inline = "c", group = "Style")
+onlyTf  = input.bool(true, "Draw only the chart's own timeframe (alerts still cover the others)", group = "Style")
 
 // ─────────────── Per-symbol, per-timeframe state ───────────────
 // Runs inside request.security. Returns the last two swing lows/highs (price + bar time)
@@ -94,7 +95,7 @@ f_state() =>
     [pl0[1], pl1[1], plT0[1], plT1[1], ph0[1], ph1[1], phT0[1], phT1[1], bullT[1], bullC[1], bullL[1], bullLT[1], bullX[1], bearT[1], bearC[1], bearL[1], bearLT[1], bearX[1]]
 
 // ───────────────────────── Drawing ─────────────────────────
-f_draw(bool isLong, string tfName, int tfMs, int swT1, float sw1, int swT0, float sw0, int cisdT, float cisdC, float cisdL, int cisdLT, float stop) =>
+f_draw(bool isLong, string tfName, int tfMs, int swT1, float sw1, int swT0, float sw0, int cisdT, float cisdC, float cisdL, int cisdLT, float stop, float tp) =>
     color c = isLong ? bullCol : bearCol
     string comp = syminfo.ticker(compSym)
     // SMT line between the two swings on this chart
@@ -104,15 +105,12 @@ f_draw(bool isLong, string tfName, int tfMs, int swT1, float sw1, int swT0, floa
     line.new(cisdLT, cisdL, cisdT, cisdL, xloc = xloc.bar_time, color = c, style = line.style_dashed, width = 1)
     label.new(cisdT, cisdC, tfName + " CISD", xloc = xloc.bar_time, style = isLong ? label.style_label_down : label.style_label_up, color = c, textcolor = color.white, size = size.small)
     // Position from the CISD candle close
-    float risk = math.abs(cisdC - stop)
-    float tp = isLong ? cisdC + rr * risk : cisdC - rr * risk
-    if showPos and risk > 0
+    if showPos and cisdC != stop
         int right = cisdT + posBars * tfMs
         box.new(cisdT, math.max(cisdC, tp), right, math.min(cisdC, tp), xloc = xloc.bar_time, border_color = color.new(color.green, 40), bgcolor = color.new(color.green, 82), text = "TP " + str.tostring(tp, format.mintick), text_color = color.white, text_size = size.small, text_halign = text.align_right, text_valign = isLong ? text.align_top : text.align_bottom)
         box.new(cisdT, math.max(cisdC, stop), right, math.min(cisdC, stop), xloc = xloc.bar_time, border_color = color.new(color.red, 40), bgcolor = color.new(color.red, 82), text = "SL " + str.tostring(stop, format.mintick), text_color = color.white, text_size = size.small, text_halign = text.align_right, text_valign = isLong ? text.align_bottom : text.align_top)
         line.new(cisdT, cisdC, right, cisdC, xloc = xloc.bar_time, color = color.white, width = 1)
         label.new(right, cisdC, (isLong ? "BUY " : "SELL ") + str.tostring(cisdC, format.mintick), xloc = xloc.bar_time, style = label.style_label_left, color = c, textcolor = color.white, size = size.small)
-    tp
 
 // ───────────────────── Signal per timeframe ─────────────────────
 f_signal(simple string tf, simple string tfName, simple bool enabled) =>
@@ -124,6 +122,8 @@ f_signal(simple string tf, simple string tfName, simple bool enabled) =>
     int winMs = maxBars * tfMs
     // A timeframe lower than the chart's cannot be read reliably, so it is switched off
     bool active = enabled and timeframe.in_seconds(tf) >= timeframe.in_seconds()
+    // Drawings are limited to the timeframe the chart is on, so frames never overlap
+    bool draw = not onlyTf or timeframe.in_seconds(tf) == timeframe.in_seconds()
 
     // The correlated symbol's swings that should line up with this chart's lows / highs
     float cL0 = inverse ? bPh0 : bPl0
@@ -161,12 +161,16 @@ f_signal(simple string tf, simple string tfName, simple bool enabled) =>
     if bull
         firedBull := aPlT0
         float sl = math.min(aPl0, aBullX)
-        float tp = f_draw(true, tfName, tfMs, aPlT1, aPl1, aPlT0, aPl0, aBullT, aBullC, aBullL, aBullLT, sl)
+        float tp = aBullC + rr * (aBullC - sl)
+        if draw
+            f_draw(true, tfName, tfMs, aPlT1, aPl1, aPlT0, aPl0, aBullT, aBullC, aBullL, aBullLT, sl, tp)
         alert(tfName + " BULLISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ") | BUY " + str.tostring(aBullC, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar)
     if bear
         firedBear := aPhT0
         float sl = math.max(aPh0, aBearX)
-        float tp = f_draw(false, tfName, tfMs, aPhT1, aPh1, aPhT0, aPh0, aBearT, aBearC, aBearL, aBearLT, sl)
+        float tp = aBearC - rr * (sl - aBearC)
+        if draw
+            f_draw(false, tfName, tfMs, aPhT1, aPh1, aPhT0, aPh0, aBearT, aBearC, aBearL, aBearLT, sl, tp)
         alert(tfName + " BEARISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ") | SELL " + str.tostring(aBearC, format.mintick) + " | SL " + str.tostring(sl, format.mintick) + " | TP " + str.tostring(tp, format.mintick), alert.freq_once_per_bar)
     [bull, bear]
 
