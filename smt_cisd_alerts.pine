@@ -1,0 +1,125 @@
+//@version=6
+indicator("SMT + CISD Alerts (1H / 4H / Daily)", "SMT+CISD", overlay = true, max_labels_count = 500)
+
+// ───────────────────────── Inputs ─────────────────────────
+compSym = input.symbol("CME_MINI:ES1!", "Correlated symbol (for SMT)")
+inverse = input.bool(false, "Correlated symbol is inversely correlated (e.g. DXY vs EURUSD)")
+pivL    = input.int(3, "Swing strength: bars left", minval = 1)
+pivR    = input.int(2, "Swing strength: bars right", minval = 1)
+tolBars = input.int(1, "Max bars between the two symbols' swings", minval = 0)
+maxBars = input.int(10, "Max bars from SMT swing to CISD", minval = 1)
+use1H   = input.bool(true, "1H", inline = "tf")
+use4H   = input.bool(true, "4H", inline = "tf")
+useD    = input.bool(true, "Daily", inline = "tf")
+showLbl = input.bool(true, "Show labels on chart")
+
+// ─────────────── Per-symbol, per-timeframe state ───────────────
+// Runs inside request.security. Returns the last two swing lows/highs (price + bar time)
+// and the bar time of the latest bullish / bearish CISD.
+// Everything is offset by one bar so only closed higher-timeframe bars are used (no repaint).
+f_state() =>
+    var float pl0 = na
+    var float pl1 = na
+    var int plT0 = na
+    var int plT1 = na
+    var float ph0 = na
+    var float ph1 = na
+    var int phT0 = na
+    var int phT1 = na
+    float pl = ta.pivotlow(low, pivL, pivR)
+    float ph = ta.pivothigh(high, pivL, pivR)
+    if not na(pl)
+        pl1 := pl0
+        plT1 := plT0
+        pl0 := pl
+        plT0 := time[pivR]
+    if not na(ph)
+        ph1 := ph0
+        phT1 := phT0
+        ph0 := ph
+        phT0 := time[pivR]
+
+    // CISD: close back through the open of the latest run of opposite candles
+    var float bullLvl = na
+    var float bearLvl = na
+    var int bullT = na
+    var int bearT = na
+    bool isBear = close < open
+    bool isBull = close > open
+    if isBear and not isBear[1]
+        bullLvl := open
+    if isBull and not isBull[1]
+        bearLvl := open
+    if not na(bullLvl) and close > bullLvl
+        bullT := time
+        bullLvl := na
+    if not na(bearLvl) and close < bearLvl
+        bearT := time
+        bearLvl := na
+
+    [pl0[1], pl1[1], plT0[1], plT1[1], ph0[1], ph1[1], phT0[1], phT1[1], bullT[1], bearT[1]]
+
+// ───────────────────── Signal per timeframe ─────────────────────
+f_signal(simple string tf, simple string tfName, simple bool enabled) =>
+    [aPl0, aPl1, aPlT0, aPlT1, aPh0, aPh1, aPhT0, aPhT1, aBullT, aBearT] = request.security(syminfo.tickerid, tf, f_state(), lookahead = barmerge.lookahead_on)
+    [bPl0, bPl1, bPlT0, bPlT1, bPh0, bPh1, bPhT0, bPhT1, bBullT, bBearT] = request.security(compSym, tf, f_state(), lookahead = barmerge.lookahead_on)
+
+    int tfMs = timeframe.in_seconds(tf) * 1000
+    int tolMs = tolBars * tfMs
+    int winMs = maxBars * tfMs
+
+    // The correlated symbol's swings that should line up with this chart's lows / highs
+    float cL0 = inverse ? bPh0 : bPl0
+    float cL1 = inverse ? bPh1 : bPl1
+    int cLT0 = inverse ? bPhT0 : bPlT0
+    int cLT1 = inverse ? bPhT1 : bPlT1
+    float cH0 = inverse ? bPl0 : bPh0
+    float cH1 = inverse ? bPl1 : bPh1
+    int cHT0 = inverse ? bPlT0 : bPhT0
+    int cHT1 = inverse ? bPlT1 : bPhT1
+
+    // Bullish SMT: at matching swing lows, one symbol sweeps its prior low and the other does not
+    bool lowsMatch = not na(aPl1) and not na(cL1) and math.abs(aPlT0 - cLT0) <= tolMs and math.abs(aPlT1 - cLT1) <= tolMs
+    bool aSweptLow = aPl0 < aPl1
+    bool cSweptLow = inverse ? cL0 > cL1 : cL0 < cL1
+    bool bullSMT = lowsMatch and aSweptLow != cSweptLow
+
+    // Bearish SMT: at matching swing highs, one symbol sweeps its prior high and the other does not
+    bool highsMatch = not na(aPh1) and not na(cH1) and math.abs(aPhT0 - cHT0) <= tolMs and math.abs(aPhT1 - cHT1) <= tolMs
+    bool aSweptHigh = aPh0 > aPh1
+    bool cSweptHigh = inverse ? cH0 < cH1 : cH0 > cH1
+    bool bearSMT = highsMatch and aSweptHigh != cSweptHigh
+
+    // CISD must print on this chart's symbol at/after the SMT swing, within the window
+    int lowT = math.min(aPlT0, cLT0)
+    int highT = math.min(aPhT0, cHT0)
+    bool bullOK = bullSMT and not na(aBullT) and aBullT >= lowT and aBullT - lowT <= winMs
+    bool bearOK = bearSMT and not na(aBearT) and aBearT >= highT and aBearT - highT <= winMs
+
+    // Fire once per SMT swing
+    var int firedBull = na
+    var int firedBear = na
+    bool bull = enabled and bullOK and (na(firedBull) or firedBull != aPlT0)
+    bool bear = enabled and bearOK and (na(firedBear) or firedBear != aPhT0)
+    if bull
+        firedBull := aPlT0
+        alert(tfName + " BULLISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ")", alert.freq_once_per_bar)
+        if showLbl
+            label.new(bar_index, low, tfName + "\nSMT+CISD", yloc = yloc.belowbar, style = label.style_label_up, color = color.new(color.teal, 0), textcolor = color.white, size = size.small)
+    if bear
+        firedBear := aPhT0
+        alert(tfName + " BEARISH SMT + CISD on " + syminfo.ticker + " (vs " + syminfo.ticker(compSym) + ")", alert.freq_once_per_bar)
+        if showLbl
+            label.new(bar_index, high, tfName + "\nSMT+CISD", yloc = yloc.abovebar, style = label.style_label_down, color = color.new(color.red, 0), textcolor = color.white, size = size.small)
+    [bull, bear]
+
+[bull1H, bear1H] = f_signal("60", "1H", use1H)
+[bull4H, bear4H] = f_signal("240", "4H", use4H)
+[bullD, bearD] = f_signal("D", "Daily", useD)
+
+// Optional separate alert conditions (the "Any alert() function call" option covers all of them at once)
+alertcondition(bull1H or bull4H or bullD, "Bullish SMT + CISD (any TF)", "Bullish SMT + CISD on {{ticker}}")
+alertcondition(bear1H or bear4H or bearD, "Bearish SMT + CISD (any TF)", "Bearish SMT + CISD on {{ticker}}")
+alertcondition(bull1H or bear1H, "1H SMT + CISD", "1H SMT + CISD on {{ticker}}")
+alertcondition(bull4H or bear4H, "4H SMT + CISD", "4H SMT + CISD on {{ticker}}")
+alertcondition(bullD or bearD, "Daily SMT + CISD", "Daily SMT + CISD on {{ticker}}")
